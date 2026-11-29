@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.31] - 2026-11-29
+
 ### Added
 
 - `adaptive::LevelWalk` adapts the level for a sender that measures its

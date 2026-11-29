@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-11-29
+
 - `adaptive::LevelWalk`, `OutputWindow` and `MIN_WINDOW_TIME`: a level walk
   driven by a sender's output and input rate, on top of `AdaptiveLevel`.
 
