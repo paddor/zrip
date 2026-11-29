@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `adaptive::LevelWalk`, `OutputWindow` and `MIN_WINDOW_TIME`: a level walk
+  driven by a sender's output and input rate, on top of `AdaptiveLevel`.
+
 ## [0.10.7] - 2026-11-27
 
 - Huffman literals and compressed blocks must save C zstd's minimum gain

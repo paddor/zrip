@@ -12,6 +12,11 @@
 //! Speed is input bytes per second spent compressing. End-to-end throughput
 //! varies too much between short windows to rank levels.
 //!
+//! A sender that can measure its output and input rate uses [`LevelWalk`]
+//! instead. It names the bottleneck from an [`OutputWindow`], checks each
+//! step against the input rate it carried, and now and then tries a fast
+//! safe level.
+//!
 //! ```
 //! use core::time::Duration;
 //! use zrip::adaptive::{AdaptiveLevel, Bottleneck, CompressStats};
@@ -29,6 +34,9 @@ use core::ops::RangeInclusive;
 use core::time::Duration;
 
 use crate::strategy::{DEFAULT_LEVEL, MAX_LEVEL, MIN_LEVEL};
+
+mod walk;
+pub use walk::{LevelWalk, MIN_WINDOW_TIME, OutputWindow};
 
 /// Input a window should cover at least. Smaller windows rank levels by
 /// measurement noise.

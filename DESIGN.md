@@ -173,6 +173,14 @@ input. The level moves one step at a time, reverts a step that clearly hurts,
 and settles on the best measured level. It allocates nothing and works
 without `std`.
 
+`LevelWalk` (`adaptive/walk.rs`) drives `AdaptiveLevel` for a sender that
+measures its output. It names the bottleneck from an `OutputWindow`: blocked
+output, batches that stopped with input left, or a full input queue. A step
+that carries more than 5% less input than the best recent level is blamed
+on encoding above that level and on the output below it. Now and then one
+window runs at level -4, which takes over when it carries more. OMQ's
+adaptive `zstd+tcp://` uses this walk.
+
 ## Decoder
 
 ### Pipeline
