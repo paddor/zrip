@@ -247,6 +247,11 @@ each window's compression work and what limited it: output, CPU, or idle input.
 It settles on the best measured level, which the caller applies with
 `CompressContext::set_level()`.
 
+A sender that measures its output uses `zrip::adaptive::LevelWalk` instead.
+It takes an `OutputWindow` per window (time the output refused bytes, batches
+that stopped with input left), checks each step against the input rate it
+carried, and now and then tries level -4.
+
 ## Features
 
 | Feature        | Default | Description                                   |

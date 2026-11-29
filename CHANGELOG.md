@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- `adaptive::LevelWalk` adapts the level for a sender that measures its
+  output. Each `OutputWindow` names the time the output refused bytes and
+  how many batches stopped with input left or freed a full input queue.
+  The walk drives `AdaptiveLevel` from that, checks each step against the
+  input rate it carried, and now and then tries level -4, which takes over
+  when it carries more. `LevelWalk::carry` counts input other encoders
+  finished at an earlier level. `MIN_WINDOW_TIME` is the window's minimum
+  wall time. The walk is OMQ's, from its adaptive `zstd+tcp://`.
+
 ## [0.8.30] - 2026-11-27
 
 ### Fixed
