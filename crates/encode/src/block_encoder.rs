@@ -1149,6 +1149,17 @@ fn huf_worth_trying(data: &[u8]) -> bool {
 /// from their full histogram.
 const DENSITY_SAMPLE: usize = 4096;
 
+/// Whether any count exceeds `limit`. Chunks of 16 vectorize, and a common
+/// byte stops the scan early.
+#[inline(never)]
+fn any_count_over(counts: &[u32; 256], limit: u32) -> bool {
+    counts
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .any(|chunk| chunk.iter().fold(false, |over, &c| over | (c > limit)))
+}
+
 /// Whether bytes with these counts have an order-0 entropy above
 /// `limit_fp8` bits per byte (8.8 fixed point).
 fn histogram_too_dense(counts: &[u32; 256], limit_fp8: u32) -> bool {
@@ -1279,6 +1290,18 @@ fn encode_literals_section(
         return true;
     }
     if limit != u32::MAX && lits.len() <= DENSITY_SAMPLE && histogram_too_dense(&freqs, limit) {
+        encode_raw_literals_header(lits.len(), output);
+        return true;
+    }
+    // As C zstd's `HUF_compress_internal`: when no byte is common, a fresh
+    // table does not repay its description. Short random runs pass the
+    // entropy checks above, as a few bytes cannot show more than log2(n)
+    // bits each. Longer runs keep Huffman for 7-bit data, which C sends raw.
+    if want_fresh
+        && reuse_bits.is_none()
+        && lits.len() <= DENSITY_SAMPLE
+        && !any_count_over(&freqs, (lits.len() as u32 >> 7) + 4)
+    {
         encode_raw_literals_header(lits.len(), output);
         return true;
     }

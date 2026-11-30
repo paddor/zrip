@@ -10,6 +10,9 @@
   section.
 - Literals of up to 1 KiB that the held Huffman table can encode skip the
   flatness check.
+- Without a table to reuse, literal runs of up to 4 KiB in which no byte
+  occurs more than `len / 128 + 4` times stay raw instead of building a
+  fresh Huffman table, as in C zstd's `HUF_compress_internal`.
 
 ## [0.10.8] - 2026-11-29
 

@@ -15,6 +15,11 @@
   4.7 us) and 23% faster at L3 (6.9 us, C zstd 5.7 us). Flushed 256-byte
   `PushEncoder` messages encode 23-30% faster. Some dictionary frames
   change, by at most 4 bytes.
+- Literal runs of up to 4 KiB in which no byte is common stay raw without
+  building a Huffman table first, as in C zstd. Without a dictionary,
+  random inputs of 64 B to 1 KiB compress 2.2-3.8x faster at levels 1-4.
+  On Silesia, only xml cut into 256 B and 1 KiB messages without a
+  dictionary changes, by 4-21 bytes per 1.6-2.7 MB.
 
 ## [0.8.31] - 2026-11-29
 
