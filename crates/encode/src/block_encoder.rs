@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "alloc")]
+use alloc::sync::Arc;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::output::OutputSink;
@@ -11,6 +13,7 @@ use crate::primitives;
 use crate::strategy::BlockPolicy;
 use zrip_core::Sequence;
 use zrip_core::bitstream::writer::BitWriter;
+use zrip_core::dict::Dictionary;
 use zrip_core::error::CompressError;
 use zrip_core::fse::{
     FseDecodeEntry, LL_DEFAULT_ACCURACY, LL_DEFAULT_DIST, ML_DEFAULT_ACCURACY, ML_DEFAULT_DIST,
@@ -114,6 +117,61 @@ impl Default for SeqFreqs {
     }
 }
 
+/// A dictionary's entropy tables in encoder form, built once and shared by
+/// every frame that starts with them.
+pub(crate) struct DictEntropy {
+    huffman: Option<HuffmanEncodeTable>,
+    ll: Option<FseEncodeTable>,
+    of: Option<FseEncodeTable>,
+    ml: Option<FseEncodeTable>,
+}
+
+impl DictEntropy {
+    pub fn new(dict: &Dictionary) -> Arc<Self> {
+        // Largest codes: 35 for literal lengths, 31 for offsets, 52 for
+        // match lengths.
+        Arc::new(Self {
+            huffman: dict
+                .huf_table()
+                .and_then(|(dt, tl)| HuffmanEncodeTable::from_decode_table(dt, tl)),
+            ll: dict
+                .ll_table()
+                .map(|(dt, al)| FseEncodeTable::from_decode_table(dt, al, 35)),
+            of: dict
+                .of_table()
+                .map(|(dt, al)| FseEncodeTable::from_decode_table(dt, al, 31)),
+            ml: dict
+                .ml_table()
+                .map(|(dt, al)| FseEncodeTable::from_decode_table(dt, al, 52)),
+        })
+    }
+
+    /// The three sequence tables, when the dictionary has all of them.
+    fn seq_tables(&self) -> Option<(&FseEncodeTable, &FseEncodeTable, &FseEncodeTable)> {
+        Some((self.ll.as_ref()?, self.of.as_ref()?, self.ml.as_ref()?))
+    }
+}
+
+/// Which Huffman table the decoder holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HuffmanPrev {
+    None,
+    /// The dictionary's.
+    Dict,
+    /// The one in this workspace slot.
+    Slot(usize),
+}
+
+impl HuffmanPrev {
+    /// The slot a table built for the next block goes to.
+    fn fresh_slot(self) -> usize {
+        match self {
+            Self::Slot(i) => 1 - i,
+            _ => 0,
+        }
+    }
+}
+
 /// Buffers and entropy tables kept across the blocks of a frame.
 pub(crate) struct BlockEncodeWorkspace {
     /// Literals of the last packed block in `lit_buf[..lit_len]`. The buffer
@@ -127,8 +185,7 @@ pub(crate) struct BlockEncodeWorkspace {
     pub pred_seq: Vec<u8>,
     /// Sequences section with tables built for the block.
     pub cust_seq: Vec<u8>,
-    /// Sequences section in repeat mode, with `prev_ll`, `prev_of` and
-    /// `prev_ml`.
+    /// Sequences section in repeat mode, with the dictionary's tables.
     pub repeat_seq: Vec<u8>,
     /// Huffman literal streams; bytes past the encoded length are scratch.
     pub huf_concat: Vec<u8>,
@@ -137,21 +194,20 @@ pub(crate) struct BlockEncodeWorkspace {
     num_packed: usize,
     seq_freqs: SeqFreqs,
     custom_seq_tables: CustomSeqTables,
-    /// Huffman tables. Slot `huffman_prev` holds the one the decoder has:
-    /// the last one a compressed block sent, which raw literals and raw
-    /// blocks leave in place, as in C zstd. The other slot holds a table
-    /// built for the block being encoded, which takes over by index once
-    /// that block is written compressed, so no table is copied.
+    /// Huffman tables built for blocks. `huffman_prev` names the one the
+    /// decoder has: the dictionary's, or the last one a compressed block
+    /// sent, which raw literals and raw blocks leave in place, as in C zstd.
+    /// The fresh slot holds a table built for the block being encoded, which
+    /// takes over by index once that block is written compressed, so no table
+    /// is copied.
     huffman: [Option<HuffmanEncodeTable>; 2],
-    huffman_prev: usize,
-    /// The dictionary's literal length table, for repeat mode.
-    /// `encode_compressed_block` clears all three once it codes a block's
-    /// sequences.
-    pub prev_ll: Option<FseEncodeTable>,
-    /// The dictionary's offset table; see `prev_ll`.
-    pub prev_of: Option<FseEncodeTable>,
-    /// The dictionary's match length table; see `prev_ll`.
-    pub prev_ml: Option<FseEncodeTable>,
+    huffman_prev: HuffmanPrev,
+    /// The dictionary's tables for this frame, shared rather than copied.
+    dict: Option<Arc<DictEntropy>>,
+    /// Whether the decoder still holds the dictionary's FSE tables, for
+    /// repeat mode. `encode_compressed_block` clears it once it codes a
+    /// block's sequences.
+    dict_seq: bool,
 }
 
 impl BlockEncodeWorkspace {
@@ -170,36 +226,57 @@ impl BlockEncodeWorkspace {
             seq_freqs: SeqFreqs::default(),
             custom_seq_tables: CustomSeqTables::new(),
             huffman: [None, None],
-            huffman_prev: 0,
-            prev_ll: None,
-            prev_of: None,
-            prev_ml: None,
+            huffman_prev: HuffmanPrev::None,
+            dict: None,
+            dict_seq: false,
         }
     }
 
     /// The Huffman table the decoder holds.
     #[cfg(test)]
     fn prev_huffman(&self) -> Option<&HuffmanEncodeTable> {
-        self.huffman[self.huffman_prev].as_ref()
+        match self.huffman_prev {
+            HuffmanPrev::None => None,
+            HuffmanPrev::Dict => self.dict.as_ref().and_then(|d| d.huffman.as_ref()),
+            HuffmanPrev::Slot(i) => self.huffman[i].as_ref(),
+        }
     }
 
-    /// Sets the Huffman table the decoder holds, as at a frame start.
-    pub fn set_prev_huffman(&mut self, table: Option<HuffmanEncodeTable>) {
-        self.huffman[self.huffman_prev] = table;
-        self.huffman[1 - self.huffman_prev] = None;
+    /// Starts a frame whose decoder holds `dict`'s tables, or none. With
+    /// `huffman` false the dictionary's Huffman table is left out.
+    pub fn start_frame(&mut self, dict: Option<Arc<DictEntropy>>, huffman: bool) {
+        self.huffman = [None, None];
+        self.huffman_prev = match &dict {
+            Some(d) if huffman && d.huffman.is_some() => HuffmanPrev::Dict,
+            _ => HuffmanPrev::None,
+        };
+        self.dict_seq = dict.as_ref().is_some_and(|d| d.seq_tables().is_some());
+        self.dict = dict;
+    }
+
+    /// Forgets the decoder's Huffman table, as at a frame start without a
+    /// dictionary.
+    pub fn reset_huffman(&mut self) {
+        self.huffman = [None, None];
+        self.huffman_prev = HuffmanPrev::None;
     }
 }
 
 /// The decoder's Huffman table and the slot for a fresh one.
-fn huffman_slots(
-    huffman: &mut [Option<HuffmanEncodeTable>; 2],
-    prev: usize,
-) -> (Option<&HuffmanEncodeTable>, &mut Option<HuffmanEncodeTable>) {
+fn huffman_slots<'a>(
+    huffman: &'a mut [Option<HuffmanEncodeTable>; 2],
+    prev: HuffmanPrev,
+    dict: Option<&'a DictEntropy>,
+) -> (
+    Option<&'a HuffmanEncodeTable>,
+    &'a mut Option<HuffmanEncodeTable>,
+) {
     let [a, b] = huffman;
-    if prev == 0 {
-        (a.as_ref(), b)
-    } else {
-        (b.as_ref(), a)
+    match prev {
+        HuffmanPrev::Slot(0) => (a.as_ref(), b),
+        HuffmanPrev::Slot(_) => (b.as_ref(), a),
+        HuffmanPrev::Dict => (dict.and_then(|d| d.huffman.as_ref()), a),
+        HuffmanPrev::None => (None, a),
     }
 }
 
@@ -330,12 +407,9 @@ impl FseEncodeTable {
         }
     }
 
-    /// Whether every symbol with a nonzero count in `freqs` has a state.
-    fn covers(&self, freqs: &[u32]) -> bool {
-        freqs
-            .iter()
-            .enumerate()
-            .all(|(s, &f)| f == 0 || (s < MAX_SYMBOLS && self.present >> s & 1 == 1))
+    /// Whether every symbol set in `seen` has a state.
+    fn covers(&self, seen: u64) -> bool {
+        seen & !self.present == 0
     }
 
     /// Rebuilds the table from a normalized `distribution`, where -1 marks
@@ -627,8 +701,11 @@ fn encode_compressed_block_impl(
         workspace,
     );
 
-    let (prev_huffman, fresh_huffman) =
-        huffman_slots(&mut workspace.huffman, workspace.huffman_prev);
+    let (prev_huffman, fresh_huffman) = huffman_slots(
+        &mut workspace.huffman,
+        workspace.huffman_prev,
+        workspace.dict.as_deref(),
+    );
     let raw_literals = encode_literals_section(
         &workspace.lit_buf[..workspace.lit_len],
         n,
@@ -643,17 +720,24 @@ fn encode_compressed_block_impl(
     // leaves in place, so they must hold every code this block uses: a far
     // offset can need a code the dictionary never saw.
     let f = &workspace.seq_freqs;
-    let has_repeat = match (&workspace.prev_ll, &workspace.prev_of, &workspace.prev_ml) {
-        (Some(ll), Some(of), Some(ml)) => ll.covers(&f.ll) && of.covers(&f.of) && ml.covers(&f.ml),
-        _ => false,
-    };
+    let repeat = workspace
+        .dict
+        .as_deref()
+        .filter(|_| workspace.dict_seq)
+        .and_then(DictEntropy::seq_tables)
+        .filter(|(ll, of, ml)| {
+            ll.covers(seen_mask::<36>(&f.ll))
+                && of.covers(seen_mask::<32>(&f.of))
+                && ml.covers(seen_mask::<53>(&f.ml))
+        });
+    let has_repeat = repeat.is_some();
 
-    if has_repeat {
+    if let Some((ll, of, ml)) = repeat {
         encode_seq_repeat(
             &workspace.packed_seqs[..workspace.num_packed],
-            workspace.prev_ll.as_ref().unwrap(),
-            workspace.prev_of.as_ref().unwrap(),
-            workspace.prev_ml.as_ref().unwrap(),
+            ll,
+            of,
+            ml,
             &mut workspace.repeat_seq,
             workspace.seq_freqs.extra_bits,
         );
@@ -700,6 +784,13 @@ fn encode_compressed_block_impl(
                 &workspace.pred_seq
             }
         }
+    } else if has_repeat
+        && workspace.repeat_seq.len() * 6 <= predefined_estimate(&workspace.seq_freqs, n) * 5
+    {
+        // The predefined tables rarely beat a dictionary's repeat tables, so
+        // they are only encoded when their estimate comes within 1/5 of the
+        // repeat section. The estimate is rough, so closer calls encode both.
+        &workspace.repeat_seq
     } else {
         encode_seq_predefined(
             &workspace.packed_seqs[..workspace.num_packed],
@@ -715,10 +806,8 @@ fn encode_compressed_block_impl(
         seq_data
     };
 
-    // Clear dict FSE tables after first block.
-    workspace.prev_ll = None;
-    workspace.prev_of = None;
-    workspace.prev_ml = None;
+    // The decoder now holds this block's sequence tables.
+    workspace.dict_seq = false;
 
     let literal_section_len =
         workspace.lit_section.len() + if raw_literals { workspace.lit_len } else { 0 };
@@ -726,7 +815,7 @@ fn encode_compressed_block_impl(
     if block_len + min_gain(src.len()) >= src.len() {
         *rep_offsets = saved_rep;
         // The decoder never sees this block's table and keeps the previous one.
-        workspace.huffman[1 - workspace.huffman_prev] = None;
+        workspace.huffman[workspace.huffman_prev.fresh_slot()] = None;
         return encode_raw_block(src, last, output);
     }
     commit_fresh_huffman(&mut workspace.huffman, &mut workspace.huffman_prev);
@@ -744,11 +833,13 @@ fn encode_compressed_block_impl(
 }
 
 /// Makes the table the block just written sent the decoder's previous one.
-fn commit_fresh_huffman(huffman: &mut [Option<HuffmanEncodeTable>; 2], prev: &mut usize) {
-    let fresh = 1 - *prev;
+fn commit_fresh_huffman(huffman: &mut [Option<HuffmanEncodeTable>; 2], prev: &mut HuffmanPrev) {
+    let fresh = prev.fresh_slot();
     if huffman[fresh].is_some() {
-        huffman[*prev] = None;
-        *prev = fresh;
+        if let HuffmanPrev::Slot(old) = *prev {
+            huffman[old] = None;
+        }
+        *prev = HuffmanPrev::Slot(fresh);
     }
 }
 
@@ -762,8 +853,11 @@ fn encode_literals_only_block(
     workspace: &mut BlockEncodeWorkspace,
     policy: BlockPolicy,
 ) -> Result<(), CompressError> {
-    let (prev_huffman, fresh_huffman) =
-        huffman_slots(&mut workspace.huffman, workspace.huffman_prev);
+    let (prev_huffman, fresh_huffman) = huffman_slots(
+        &mut workspace.huffman,
+        workspace.huffman_prev,
+        workspace.dict.as_deref(),
+    );
     let raw_literals = encode_literals_section(
         src,
         0,
@@ -777,7 +871,7 @@ fn encode_literals_only_block(
     let block_len = workspace.lit_section.len() + 1;
     if raw_literals || block_len + min_gain(src.len()) >= src.len() {
         // The decoder never sees this block's table and keeps the previous one.
-        workspace.huffman[1 - workspace.huffman_prev] = None;
+        workspace.huffman[workspace.huffman_prev.fresh_slot()] = None;
         return encode_raw_block(src, last, output);
     }
     commit_fresh_huffman(&mut workspace.huffman, &mut workspace.huffman_prev);
@@ -883,9 +977,7 @@ fn encode_compressed_block_raw_impl(
 
     // The decoder now holds the predefined tables, so later blocks must not
     // repeat the dictionary's.
-    workspace.prev_ll = None;
-    workspace.prev_of = None;
-    workspace.prev_ml = None;
+    workspace.dict_seq = false;
 
     let block_size = block_len as u32;
     let header = (block_size << 3) | 0x04 | if last { 1 } else { 0 };
@@ -1174,7 +1266,15 @@ fn encode_literals_section(
         }
         None => byte_histogram(lits),
     };
-    if histogram_too_dense(&freqs, FLAT_LITERALS_FP8) {
+    let reuse_bits = prev_huffman.and_then(|p| p.estimate_bits(&freqs));
+    // As C zstd at its fast strategies: short literals keep a table that can
+    // encode them. A fresh one rarely repays its description there, and
+    // building it costs more than encoding them.
+    let prefer_reuse = reuse_bits.is_some() && lits.len() <= 1024;
+    // The flatness check only saves building a fresh table for random bytes.
+    // A reused table needs none, and its exact estimate below sends random
+    // bytes raw anyway.
+    if !prefer_reuse && histogram_too_dense(&freqs, FLAT_LITERALS_FP8) {
         encode_raw_literals_header(lits.len(), output);
         return true;
     }
@@ -1182,11 +1282,6 @@ fn encode_literals_section(
         encode_raw_literals_header(lits.len(), output);
         return true;
     }
-    let reuse_bits = prev_huffman.and_then(|p| p.estimate_bits(&freqs));
-    // As C zstd at its fast strategies: short literals keep a table that can
-    // encode them. A fresh one rarely repays its description there, and
-    // building it costs more than encoding them.
-    let prefer_reuse = reuse_bits.is_some() && lits.len() <= 1024;
     let fresh = if want_fresh && !prefer_reuse {
         HuffmanEncodeTable::from_histogram(&freqs).map(|t| {
             let bits = t.estimate_bits(&freqs).unwrap_or(u64::MAX)
@@ -2052,6 +2147,28 @@ fn estimate_predefined_cost(
         4
     };
     (total_bits as usize + 17 + 8) / 8 + header_bytes
+}
+
+/// Bit `c` is set when code `c` below `N` has a count. Branchless, so it
+/// vectorizes.
+fn seen_mask<const N: usize>(counts: &[u32; 256]) -> u64 {
+    const { assert!(N <= 64) };
+    let mut mask = 0u64;
+    for (i, &c) in counts.first_chunk::<N>().unwrap().iter().enumerate() {
+        mask |= u64::from(c != 0) << i;
+    }
+    mask
+}
+
+/// [`estimate_predefined_cost`] for the codes counted in `f`.
+fn predefined_estimate(f: &SeqFreqs, n: usize) -> usize {
+    estimate_predefined_cost(
+        f.ll.first_chunk::<36>().unwrap(),
+        f.ml.first_chunk::<53>().unwrap(),
+        f.of.first_chunk::<32>().unwrap(),
+        f.extra_bits,
+        n,
+    )
 }
 
 /// Rough FSE cost of codes with counts `freqs`, in bits: about

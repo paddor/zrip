@@ -584,20 +584,7 @@ pub(crate) fn compress_with_dict_to(
         let mut rep_offsets = *dict.rep_offsets();
         let mut workspace = block_encoder::BlockEncodeWorkspace::new();
 
-        // Largest codes: 35 for literal lengths, 31 for offsets, 52 for
-        // match lengths.
-        workspace.prev_ll = dict
-            .ll_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 35));
-        workspace.prev_of = dict
-            .of_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 31));
-        workspace.prev_ml = dict
-            .ml_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 52));
-        workspace.set_prev_huffman(dict.huf_table().and_then(|(dt, tl)| {
-            zrip_core::huffman::encode::HuffmanEncodeTable::from_decode_table(dt, tl)
-        }));
+        workspace.start_frame(Some(block_encoder::DictEntropy::new(dict)), true);
 
         if input.len() <= MAX_BLOCK_SIZE {
             let sequences = match params.strategy {

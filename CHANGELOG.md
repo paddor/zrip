@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Small messages compress faster with a dictionary. A `CompressContext`
+  with a dictionary converts the dictionary's entropy tables once and shares
+  them with every frame instead of copying them per frame. While the
+  dictionary's sequence tables apply, the predefined ones are encoded only
+  when their estimate comes within a fifth of the dictionary's. Literals of
+  up to 1 KiB that the held Huffman table can encode skip the flatness
+  check. On 1,041 corrosion changesets of 1.1 KB on average with a 16 KiB
+  dictionary, a reused context encodes 29% faster at L1 (4.9 us, C zstd
+  4.7 us) and 23% faster at L3 (6.9 us, C zstd 5.7 us). Flushed 256-byte
+  `PushEncoder` messages encode 23-30% faster. Some dictionary frames
+  change, by at most 4 bytes.
+
 ## [0.8.31] - 2026-11-29
 
 ### Added
