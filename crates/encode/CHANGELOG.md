@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- A prepared dictionary builds its encoder entropy tables once and shares
+  them with its frames through an `Arc`, instead of cloning them per frame.
+- Repeat mode checks the codes a block uses with bit masks.
+- While the dictionary's sequence tables apply, the predefined tables are
+  encoded only when their estimate comes within a fifth of the repeat
+  section.
+- Literals of up to 1 KiB that the held Huffman table can encode skip the
+  flatness check.
+
 ## [0.10.8] - 2026-11-29
 
 - `adaptive::LevelWalk`, `OutputWindow` and `MIN_WINDOW_TIME`: a level walk

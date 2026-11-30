@@ -5,9 +5,10 @@
 //! tables carried across them, and appends frame bytes to a caller's `Vec`.
 #![forbid(unsafe_code)]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::block_encoder::{self, BlockEncodeWorkspace};
+use crate::block_encoder::{self, BlockEncodeWorkspace, DictEntropy};
 use crate::context;
 use crate::dfast;
 use crate::fast;
@@ -21,7 +22,6 @@ use zrip_core::Sequence;
 use zrip_core::dict::Dictionary;
 use zrip_core::error::CompressError;
 use zrip_core::frame::MAX_BLOCK_SIZE;
-use zrip_core::huffman::encode::HuffmanEncodeTable;
 use zrip_core::xxhash::Xxh64State;
 
 /// Smallest growth step for the window once a frame spans blocks.
@@ -47,6 +47,8 @@ pub(crate) struct EncodeState {
     hasher: Xxh64State,
     workspace: BlockEncodeWorkspace,
     dict: Option<Dictionary>,
+    /// `dict`'s entropy tables, built once.
+    dict_entropy: Option<Arc<DictEntropy>>,
     /// The next block is the first of a frame with a dictionary, and seeds
     /// the tables with it.
     first_block: bool,
@@ -84,6 +86,7 @@ impl EncodeState {
             window_buf.extend_from_slice(d.content());
         }
         let block_start = window_buf.len();
+        let dict_entropy = dict.as_ref().map(DictEntropy::new);
         #[cfg(feature = "ldm")]
         let ldm_state = params.ldm_params.as_ref().map(LdmState::new);
         Self {
@@ -93,6 +96,7 @@ impl EncodeState {
             hasher: Xxh64State::new(0),
             workspace: BlockEncodeWorkspace::new(),
             dict,
+            dict_entropy,
             first_block,
             // Allocated by the first block, so frames that never need them
             // (see `PushEncoder`) skip zeroing them.
@@ -133,19 +137,7 @@ impl EncodeState {
         self.stale_window.clear();
         let (dict_id, prefix, rep_offsets) = match &self.dict {
             Some(d) => {
-                self.workspace.prev_ll = d
-                    .ll_table()
-                    .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 35));
-                self.workspace.prev_of = d
-                    .of_table()
-                    .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 31));
-                self.workspace.prev_ml = d
-                    .ml_table()
-                    .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 52));
-                self.workspace.set_prev_huffman(
-                    d.huf_table()
-                        .and_then(|(dt, tl)| HuffmanEncodeTable::from_decode_table(dt, tl)),
-                );
+                self.workspace.start_frame(self.dict_entropy.clone(), true);
                 (Some(d.id()), d.content(), *d.rep_offsets())
             }
             None => (None, &[][..], [1, 4, 8]),
@@ -185,7 +177,7 @@ impl EncodeState {
             None => [1, 4, 8],
         };
         self.hasher = Xxh64State::new(0);
-        self.workspace.set_prev_huffman(None);
+        self.workspace.reset_huffman();
         self.window_buf.clear();
         if let Some(ref d) = self.dict {
             self.window_buf.extend_from_slice(d.content());

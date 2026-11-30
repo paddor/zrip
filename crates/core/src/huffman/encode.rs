@@ -759,10 +759,22 @@ fn weight_histogram(weights: &[u8]) -> [u32; WEIGHT_HIST_LEN] {
     hist
 }
 
+/// Below this many bytes, [`byte_histogram`] counts into one table.
+const SHORT_HISTOGRAM: usize = 1024;
+
 /// Counts byte frequencies into four interleaved tables, so runs of one byte
 /// value do not serialize on a single counter. Each 8-byte word is loaded
 /// once and split with shifts, which takes 15% less time than byte loads.
+/// Short data counts into one table: zeroing and summing four costs more
+/// than the stalls they avoid.
 pub fn byte_histogram(data: &[u8]) -> [u32; MAX_SYMBOL_VALUE + 1] {
+    if data.len() < SHORT_HISTOGRAM {
+        let mut t = [0u32; MAX_SYMBOL_VALUE + 1];
+        for &b in data {
+            t[usize::from(b)] += 1;
+        }
+        return t;
+    }
     let mut t = [[0u32; MAX_SYMBOL_VALUE + 1]; 4];
     let (chunks, tail) = data.as_chunks::<8>();
     for c in chunks {

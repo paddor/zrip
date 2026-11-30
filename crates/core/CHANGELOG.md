@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `byte_histogram` counts data under 1 KiB into one table.
+
 ## [0.14.5] - 2026-11-27
 
 - `parse_frame_header` reads an 8-byte content size of `u64::MAX` as no

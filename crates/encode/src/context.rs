@@ -3,9 +3,11 @@
 #[cfg(feature = "alloc")]
 use alloc::borrow::Cow;
 #[cfg(feature = "alloc")]
+use alloc::sync::Arc;
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use crate::block_encoder::{self, BlockEncodeWorkspace};
+use crate::block_encoder::{self, BlockEncodeWorkspace, DictEntropy};
 use crate::fast::AttachedDict;
 use crate::output::{OutputSink, SliceSink};
 use crate::rebase::{self, PositionBase};
@@ -16,7 +18,6 @@ use zrip_core::Sequence;
 use zrip_core::dict::Dictionary;
 use zrip_core::error::CompressError;
 use zrip_core::frame::MAX_BLOCK_SIZE;
-use zrip_core::huffman::encode::HuffmanEncodeTable;
 use zrip_core::xxhash::{Xxh64State, xxh64};
 
 /// Largest input that keeps the dictionary in its own tables instead of
@@ -74,10 +75,7 @@ pub(crate) struct PreparedDict {
     prefix_len: usize,
     rep_offsets: [u32; 3],
     dict_id: u32,
-    huf_table: Option<HuffmanEncodeTable>,
-    ll_table: Option<block_encoder::FseEncodeTable>,
-    of_table: Option<block_encoder::FseEncodeTable>,
-    ml_table: Option<block_encoder::FseEncodeTable>,
+    entropy: Arc<DictEntropy>,
 }
 
 impl PreparedDict {
@@ -114,22 +112,6 @@ impl PreparedDict {
             }
         }
 
-        let huf_table = dict
-            .huf_table()
-            .and_then(|(dt, tl)| HuffmanEncodeTable::from_decode_table(dt, tl));
-
-        // Largest codes: 35 for literal lengths, 31 for offsets, 52 for
-        // match lengths.
-        let ll_table = dict
-            .ll_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 35));
-        let of_table = dict
-            .of_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 31));
-        let ml_table = dict
-            .ml_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 52));
-
         Self {
             combined,
             params: *params,
@@ -141,10 +123,7 @@ impl PreparedDict {
             prefix_len,
             rep_offsets: *dict.rep_offsets(),
             dict_id: dict.id(),
-            huf_table,
-            ll_table,
-            of_table,
-            ml_table,
+            entropy: DictEntropy::new(dict),
         }
     }
 
@@ -451,19 +430,8 @@ impl CompressContext {
         let params =
             strategy::level_params_with_prefix(self.level, dict.content().len(), input.len())
                 .expect("level validated at construction");
-        self.workspace.prev_ll = dict
-            .ll_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 35));
-        self.workspace.prev_of = dict
-            .of_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 31));
-        self.workspace.prev_ml = dict
-            .ml_table()
-            .map(|(dt, al)| block_encoder::FseEncodeTable::from_decode_table(dt, al, 52));
-        self.workspace.set_prev_huffman(
-            dict.huf_table()
-                .and_then(|(dt, tl)| HuffmanEncodeTable::from_decode_table(dt, tl)),
-        );
+        self.workspace
+            .start_frame(Some(DictEntropy::new(dict)), true);
         self.output.clear();
         compress_core(
             input,
@@ -534,21 +502,12 @@ impl CompressContext {
 
         let prep = self.prepared.as_ref().unwrap();
 
-        if use_attached {
-            self.workspace
-                .set_prev_huffman(if params.force_raw_literals {
-                    None
-                } else {
-                    prep.huf_table.clone()
-                });
-        } else if let Some(ref huf) = prep.huf_table {
-            self.workspace.set_prev_huffman(Some(huf.clone()));
-        } else {
-            self.workspace.set_prev_huffman(None);
-        }
-        self.workspace.prev_ll = prep.ll_table.clone();
-        self.workspace.prev_of = prep.of_table.clone();
-        self.workspace.prev_ml = prep.ml_table.clone();
+        // Attached inputs at levels that keep literals raw leave the
+        // dictionary's Huffman table out.
+        self.workspace.start_frame(
+            Some(prep.entropy.clone()),
+            !(use_attached && params.force_raw_literals),
+        );
 
         output.reserve(input.len() + 32);
         write_frame_header_with_checksum(
@@ -778,10 +737,7 @@ impl CompressContext {
 
         let params = strategy::level_params_with_prefix(self.level, prefix_len, input.len())
             .expect("level validated at construction");
-        self.workspace.set_prev_huffman(prep.huf_table.clone());
-        self.workspace.prev_ll = prep.ll_table.clone();
-        self.workspace.prev_of = prep.of_table.clone();
-        self.workspace.prev_ml = prep.ml_table.clone();
+        self.workspace.start_frame(Some(prep.entropy.clone()), true);
         compress_core(
             input,
             params,
@@ -834,10 +790,7 @@ pub(crate) fn compress_core<S: OutputSink>(
     let long_size = 1usize << params.hash_log;
 
     if prefix.is_empty() {
-        workspace.set_prev_huffman(None);
-        workspace.prev_ll = None;
-        workspace.prev_of = None;
-        workspace.prev_ml = None;
+        workspace.start_frame(None, false);
     }
 
     output.reserve(input.len() + 32);
