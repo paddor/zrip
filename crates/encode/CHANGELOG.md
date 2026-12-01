@@ -13,6 +13,7 @@
 - Without a table to reuse, literal runs of up to 4 KiB in which no byte
   occurs more than `len / 128 + 4` times stay raw instead of building a
   fresh Huffman table, as in C zstd's `HUF_compress_internal`.
+- The package includes the MIT `LICENSE` file.
 
 ## [0.10.8] - 2026-11-29
 

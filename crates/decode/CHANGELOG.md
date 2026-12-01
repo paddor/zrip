@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The package includes the MIT `LICENSE` file.
+
 ## [0.8.23] - 2026-11-27
 
 - Frames whose 8-byte content size is `u64::MAX` decode as frames without
