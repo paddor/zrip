@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.14.6] - 2026-12-01
+
 - `byte_histogram` counts data under 1 KiB into one table.
 - The package includes the MIT `LICENSE` file.
 

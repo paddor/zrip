@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.32] - 2026-12-01
+
 ### Changed
 
 - Small messages compress faster with a dictionary. A `CompressContext`
