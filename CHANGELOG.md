@@ -21,6 +21,11 @@
   On Silesia, only xml cut into 256 B and 1 KiB messages without a
   dictionary changes, by 4-21 bytes per 1.6-2.7 MB.
 
+### Fixed
+
+- The `zrip-core`, `zrip-decode` and `zrip-encode` packages include the
+  MIT `LICENSE` file. Only the `zrip` package did.
+
 ## [0.8.31] - 2026-11-29
 
 ### Added
