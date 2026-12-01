@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.9] - 2026-12-01
+
 - A prepared dictionary builds its encoder entropy tables once and shares
   them with its frames through an `Arc`, instead of cloning them per frame.
 - Repeat mode checks the codes a block uses with bit masks.
