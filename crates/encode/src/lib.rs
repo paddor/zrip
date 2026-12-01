@@ -225,6 +225,11 @@ fn window_descriptor_for_log(window_log: u32) -> u8 {
     ((window_log - 10) as u8) << 3
 }
 
+/// Blocks shorter than this are stored raw without a match search, as in C
+/// zstd (`ZSTD_buildSeqStore`). Their block header and one sequence already
+/// take as many bytes as the raw block, so a search cannot shrink them.
+pub(crate) const MIN_SEARCH_BLOCK: usize = 7;
+
 /// Whether to store `data`, a block of an `input_len`-byte input, raw without
 /// a match search.
 ///
@@ -235,7 +240,8 @@ pub(crate) fn skip_match_search(
     input_len: usize,
     data: &[u8],
 ) -> bool {
-    !strategy::keeps_raw_literals(params, input_len) && block_looks_incompressible(data)
+    data.len() < MIN_SEARCH_BLOCK
+        || (!strategy::keeps_raw_literals(params, input_len) && block_looks_incompressible(data))
 }
 
 /// Whether `data` looks as flat as random bytes.
@@ -289,12 +295,10 @@ pub(crate) fn clamp_params_to_src_size(params: &mut strategy::LevelParams, src_l
     params.window_log = params
         .window_log
         .clamp(strategy::WINDOW_LOG_MIN, strategy::WINDOW_LOG_MAX);
-    if src_len >= 2 {
-        let src_log = strategy::src_log(src_len);
-        params.hash_log = params.hash_log.min(src_log).max(strategy::HASH_LOG_MIN);
-        params.chain_log = params.chain_log.min(src_log).max(strategy::HASH_LOG_MIN);
-        params.window_log = params.window_log.min(src_log);
-    }
+    let src_log = strategy::src_log(src_len);
+    params.hash_log = params.hash_log.min(src_log).max(strategy::HASH_LOG_MIN);
+    params.chain_log = params.chain_log.min(src_log).max(strategy::HASH_LOG_MIN);
+    params.window_log = params.window_log.min(src_log);
 }
 
 /// [`compress`] with explicit `params` instead of a level. The table and
@@ -769,10 +773,29 @@ mod tests {
 
     #[test]
     fn src_log_rounds_up() {
+        assert_eq!(strategy::src_log(0), 1);
+        assert_eq!(strategy::src_log(1), 1);
         assert_eq!(strategy::src_log(2), 1);
         assert_eq!(strategy::src_log(3), 2);
         assert_eq!(strategy::src_log(1 << 10), 10);
         assert_eq!(strategy::src_log((1 << 10) + 1), 11);
+    }
+
+    #[test]
+    fn inputs_under_seven_bytes_are_one_raw_block() {
+        for level in strategy::MIN_LEVEL..=strategy::MAX_LEVEL {
+            for len in 1..MIN_SEARCH_BLOCK {
+                let input = alloc::vec![b'a'; len];
+                let frame = compress(&input, level).unwrap();
+                // Magic, descriptor, 1-byte content size, block header, data,
+                // checksum.
+                assert_eq!(frame.len(), 4 + 1 + 1 + 3 + len + 4, "L{level} {len} B");
+                let header = u32::from_le_bytes([frame[6], frame[7], frame[8], 0]);
+                assert_eq!(header & 1, 1, "L{level} {len} B: last block");
+                assert_eq!((header >> 1) & 3, 0, "L{level} {len} B: raw block");
+                assert_eq!(header >> 3, len as u32, "L{level} {len} B: block size");
+            }
+        }
     }
 
     #[test]

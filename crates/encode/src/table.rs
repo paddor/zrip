@@ -345,6 +345,35 @@ mod per_frame {
         }
     }
 
+    /// Inputs under 7 bytes skip the match search, as in C zstd, and size
+    /// their tables to the input, so a reused context zeroes nothing after
+    /// its first frame.
+    #[test]
+    fn tiny_inputs() {
+        for level in LEVELS {
+            for size in 0..crate::MIN_SEARCH_BLOCK {
+                let input = sample(size);
+                let params = strategy::level_params_for_size(level, size).unwrap();
+                let bytes = table_bytes(&params);
+                assert!(bytes <= 512, "L{level} {size} B: {bytes} table bytes");
+                let what = format!("compress L{level} {size} B");
+                let zeroed = frame(&what, || {
+                    crate::compress(&input, level).unwrap();
+                });
+                assert!(zeroed <= bytes, "{what}: zeroed {zeroed} bytes");
+                let mut ctx = CompressContext::new(level).unwrap();
+                ctx.compress(&input).unwrap();
+                for n in 1..3 {
+                    let what = format!("context frame {n} L{level} {size} B");
+                    let zeroed = frame(&what, || {
+                        ctx.compress(&input).unwrap();
+                    });
+                    assert_eq!(zeroed, 0, "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn push_encoder() {
         for level in LEVELS {

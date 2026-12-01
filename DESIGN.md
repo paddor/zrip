@@ -33,6 +33,9 @@ compress -> level_params_for_size -> per 128 KiB block:
   -> compressed block, or raw block if it saves under 1/64
 ```
 
+Blocks under 7 bytes skip the match finder and go out raw, as in C zstd:
+their block header and one sequence take as many bytes as the raw block.
+
 `CompressContext` owns the hash tables, sequence buffer and block workspace,
 and reuses them across calls.
 
