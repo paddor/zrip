@@ -523,12 +523,8 @@ impl CompressContext {
         } else if use_attached {
             // The input's own tables, sized to it.
             let input_log = |cap: u32| {
-                if input.len() >= 2 {
-                    cap.min(strategy::src_log(input.len()))
-                        .max(strategy::HASH_LOG_MIN)
-                } else {
-                    strategy::HASH_LOG_MIN
-                }
+                cap.min(strategy::src_log(input.len()))
+                    .max(strategy::HASH_LOG_MIN)
             };
             let input_params = LevelParams {
                 hash_log: input_log(params.hash_log),

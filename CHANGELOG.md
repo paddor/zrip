@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Inputs of 0 and 1 bytes size their match tables to the input, as larger
+  inputs already did. A reused `CompressContext` cleared full-size tables
+  for every 1-byte frame: it now encodes one in about 60 ns instead of
+  0.55 us at L-7, 1.5 us at L1, 18 us at L3 and 74 us at L4 (C zstd:
+  0.24 us). Blocks under 7 bytes skip the match search and are stored raw,
+  as in C zstd, so 2- to 6-byte frames encode 15-33% faster. Output is
+  unchanged.
+
 ## [0.8.32] - 2026-12-01
 
 ### Changed
