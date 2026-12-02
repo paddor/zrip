@@ -116,7 +116,9 @@ also tries the long table at the next position.
 - **Sequences.** One pass packs all sequences into codes and extra bits and
   counts code frequencies. FSE encoding then walks the packed array. The
   encoder picks the smallest of predefined, custom and repeat tables. Blocks
-  with under 64 sequences use predefined tables.
+  with under 64 sequences use predefined or repeat tables. Blocks that keep
+  literals raw skip the counts: per-code costs, built once per dictionary,
+  pick the predefined tables or the dictionary's.
 - **Literals.** Huffman with treeless reuse of the previous table, four
   streams from 1 KiB up. Literals stay raw when Huffman cannot win: order-0
   entropy above 7.97 bits per byte, or above 6.25 at L-6 to L-1. Faster
@@ -148,7 +150,12 @@ level uses. `CompressContext::set_level()` prepares it again.
   search normally. Outside the tier, prefill per call. DFast always does this.
 
 `zrip-core` trains dictionaries with FastCOVER and writes the standard zstd
-dictionary format.
+dictionary format. Greedy matching of the samples against the content gives
+the entropy tables. Each FSE table gets the accuracy log that codes the
+samples' sequences and the final states of their blocks in the fewest bits,
+with a state for every code. With `k` 0, FastCOVER trains a dictionary on
+three in four samples for each segment size and keeps the size whose
+dictionary codes the rest in the fewest bits.
 
 ### Streaming (`streaming.rs`)
 

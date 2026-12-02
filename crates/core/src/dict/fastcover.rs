@@ -1,5 +1,5 @@
-//! Dictionary content selection after C zstd's FastCOVER. Simpler: no
-//! parameter search, and candidate segments are sampled.
+//! Dictionary content selection after C zstd's FastCOVER. Simpler:
+//! candidate segments are sampled, and only the segment size is searched.
 
 #![forbid(unsafe_code)]
 
@@ -7,10 +7,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::dict::MIN_DICT_SIZE;
+use crate::dict::finalize::{coded_bits, finalize_dictionary};
 
 /// FastCOVER parameters.
 pub struct FastCoverParams {
-    /// Segment size in bytes.
+    /// Segment size in bytes. 0 picks the size whose dictionary codes
+    /// held-out samples best, as C zstd's
+    /// `ZDICT_optimizeTrainFromBuffer_fastCover` does, which makes training
+    /// 7 to 10 times slower.
     pub k: usize,
     /// d-mer size in bytes. The frequency table has `2^min(4 * d, 24)`
     /// counters.
@@ -38,10 +42,45 @@ impl Default for FastCoverParams {
 /// keeps the end of the content that fits beside its tables.
 pub fn select_segments(samples: &[&[u8]], dict_size: usize, params: &FastCoverParams) -> Vec<u8> {
     let dict_size = dict_size.max(MIN_DICT_SIZE);
-    let d = params.d;
-    let k = params.k;
-    let accel = params.accel.max(1);
+    let k = match params.k {
+        0 => best_k(samples, dict_size, params),
+        k => k,
+    };
+    segments(samples, dict_size, k, params.d, params.accel.max(1))
+}
 
+/// Segment sizes [`FastCoverParams::k`] 0 tries. C zstd tries 50 to 2000.
+const K_CANDIDATES: [usize; 7] = [32, 64, 128, 256, 512, 1024, 2048];
+
+/// The segment size whose dictionary, trained on three in four samples,
+/// codes the others in the fewest bits by [`coded_bits`]. Under four
+/// samples, all of them train and test.
+fn best_k(samples: &[&[u8]], dict_size: usize, params: &FastCoverParams) -> usize {
+    let (train, test): (Vec<&[u8]>, Vec<&[u8]>) = if samples.len() < 4 {
+        (samples.to_vec(), samples.to_vec())
+    } else {
+        let (train, test): (Vec<_>, Vec<_>) =
+            samples.iter().enumerate().partition(|(i, _)| i % 4 != 3);
+        (
+            train.into_iter().map(|(_, &s)| s).collect(),
+            test.into_iter().map(|(_, &s)| s).collect(),
+        )
+    };
+    let accel = params.accel.max(1);
+    K_CANDIDATES
+        .into_iter()
+        .filter(|&k| k > params.d && k <= dict_size)
+        .map(|k| {
+            let content = segments(&train, dict_size, k, params.d, accel);
+            let dict = finalize_dictionary(&content, &train, dict_size);
+            (coded_bits(&dict, &test), k)
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(FastCoverParams::default().k, |(_, k)| k)
+}
+
+/// [`select_segments`] with segments of `k` bytes.
+fn segments(samples: &[&[u8]], dict_size: usize, k: usize, d: usize, accel: usize) -> Vec<u8> {
     let mut concat = Vec::new();
     let mut offsets = Vec::new();
     for &sample in samples {
@@ -89,25 +128,36 @@ pub fn select_segments(samples: &[&[u8]], dict_size: usize, params: &FastCoverPa
     let mut used = vec![false; concat.len()];
     let seg_dmers = k - d + 1;
 
-    // Prefix sum array: prefix[i] = sum of freqs[hashes[j]] for j in 0..i
-    let mut prefix = vec![0u64; num_dmers + 1];
+    // Each round scores about 512 evenly spaced start positions: by summing
+    // their d-mers' counts, or from prefix sums of all counts where that
+    // reads fewer.
+    let step = (num_dmers / 512).max(1);
+    let starts = (concat.len() + 1 - k).div_ceil(step);
+    let summed = starts * seg_dmers < num_dmers;
+    let mut prefix = vec![0u64; if summed { 0 } else { num_dmers + 1 }];
 
     while collected < content_budget {
-        // Rebuild prefix sums (frequencies change each round)
-        prefix[0] = 0;
-        for i in 0..num_dmers {
-            prefix[i + 1] = prefix[i] + freqs[hashes[i] as usize] as u64;
+        // Counts change each round.
+        if !summed {
+            for i in 0..num_dmers {
+                prefix[i + 1] = prefix[i] + freqs[hashes[i] as usize] as u64;
+            }
         }
 
         let mut best_pos = 0;
         let mut best_score = 0u64;
 
-        // Score about 512 evenly spaced start positions per round.
-        let step = (num_dmers / 512).max(1);
         let mut pos = 0;
         while pos + k <= concat.len() {
             if !used[pos] {
-                let score = prefix[pos + seg_dmers] - prefix[pos];
+                let score = if summed {
+                    hashes[pos..pos + seg_dmers]
+                        .iter()
+                        .map(|&h| u64::from(freqs[h as usize]))
+                        .sum()
+                } else {
+                    prefix[pos + seg_dmers] - prefix[pos]
+                };
                 if score > best_score {
                     best_score = score;
                     best_pos = pos;
@@ -193,4 +243,60 @@ fn read_le_partial(data: &[u8]) -> u64 {
         i += 1;
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Log lines of a few kinds, `len` bytes or so each.
+    fn lines(n: usize, len: usize) -> Vec<Vec<u8>> {
+        let kinds = ["GET /api/users", "POST /api/orders", "DELETE /api/carts"];
+        (0..n)
+            .map(|i| {
+                let mut line =
+                    alloc::format!("{} id={} status={}", kinds[i % 3], i * 7919, 200 + i % 5);
+                while line.len() < len {
+                    line.push_str(" ok");
+                }
+                line.into_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn searched_segment_size_is_a_candidate_that_fits() {
+        let samples = lines(200, 120);
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        for (dict_size, d) in [
+            (MIN_DICT_SIZE, 8),
+            (2048, 8),
+            (2048, 16),
+            (MIN_DICT_SIZE, 64),
+        ] {
+            let params = FastCoverParams { k: 0, d, accel: 1 };
+            let k = best_k(&refs, dict_size, &params);
+            assert!(K_CANDIDATES.contains(&k), "dict {dict_size} d {d}: k {k}");
+            assert!(k > d && k <= dict_size, "dict {dict_size} d {d}: k {k}");
+            assert_eq!(
+                select_segments(&refs, dict_size, &params),
+                segments(&refs, dict_size, k, d, 1),
+                "dict {dict_size} d {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn under_four_samples_all_train_and_test() {
+        let samples = lines(3, 400);
+        for n in 1..=3 {
+            let refs: Vec<&[u8]> = samples[..n].iter().map(Vec::as_slice).collect();
+            let params = FastCoverParams {
+                k: 0,
+                ..FastCoverParams::default()
+            };
+            let content = select_segments(&refs, 1024, &params);
+            assert!(!content.is_empty() && content.len() <= 1024, "{n} samples");
+        }
+    }
 }

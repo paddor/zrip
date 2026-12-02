@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `FastCoverParams { k: 0, .. }` picks the segment size by trial, as C
+  zstd's `ZDICT_optimizeTrainFromBuffer_fastCover` does. It trains a
+  dictionary on three in four samples for each size from 32 to 2048 bytes,
+  and keeps the size whose dictionary codes the other samples in the fewest
+  bits, estimated by greedy matching. Training takes 7-10 times as long.
+  On held-out JSON, text, XML and source code slices of 64 bytes to 4 KiB,
+  frames with a 2 KiB dictionary shrink 4-5% on average, up to 20% on JSON
+  logs, and grow 0.7% at most. With a 16 KiB dictionary they stay the same
+  on average and grow 2.7% at most. The default `k` stays 2048.
+
 ### Changed
 
 - Inputs of 0 and 1 bytes size their match tables to the input, as larger
@@ -18,6 +30,36 @@
   20-41% faster (L-7: 0.21 us instead of 0.35 us, C zstd 0.17 us) and C
   zstd's frames 7-13% faster. A `FrameDecoder` built the tables again for
   every frame: it now decodes 64-byte frames in 0.34 us instead of 2.65 us.
+- Blocks that keep literals raw (L-7, and L-6 to L-1 on small inputs)
+  repeat a dictionary's sequence tables when they cost fewer bits than the
+  predefined ones, by an estimate built once per dictionary, as C zstd's
+  fast levels repeat them. With a 2 KiB dictionary trained by C zstd on
+  JSON records, L-7 frames shrink 4% at 256 bytes and 7-9% from 1 KiB up,
+  and L-6 to L-2 frames 5-11% from 256 bytes up. Encoding takes 2-6%
+  longer on x86-64 and up to 4% longer on AArch64. zrip decodes these
+  frames up to 6% faster on x86-64 and up to 7% slower on AArch64.
+- Dictionaries zrip trains hold sequence tables trained on the samples
+  instead of the predefined ones. Greedy matching of the samples against
+  the content counts their codes, where C zstd compresses them, and each
+  table takes the accuracy log that codes them and their frames' final
+  states in the fewest bits, so small samples get small tables. On
+  held-out JSON, text, XML and source code slices of 64 bytes to 4 KiB,
+  L1 and L3 frames shrink up to 13%, L-7 frames up to 8%, and C zstd's
+  frames with the same dictionaries up to 14%; one case grows 1.1%. L1
+  and L3 encode 3-35% faster, as blocks repeat the dictionary's tables
+  instead of building their own, and 4 KiB frames decode up to 31%
+  faster. L-7 encodes up to 4% slower. Training takes 7-13% longer.
+- With a dictionary whose sequence tables can beat the predefined ones,
+  blocks that build no tables of their own pick between the two by
+  per-code costs instead of a rough estimate. Blocks build their own once
+  the dictionary's tables code them more than 10% and 48 bytes past their
+  entropy, down from 20% and 32 bytes: tables trained on short samples fit
+  longer inputs worse, and an 8 KiB L1 frame with a dictionary trained on
+  512-byte samples came out 1% larger than without the dictionary.
+- FastCOVER scores candidate segments from their own d-mer counts when
+  that reads fewer counts than prefix sums over all samples. It picks the
+  same content 40-59% faster on 2-8 MiB of samples with a 16 KiB
+  dictionary, and as fast on smaller sample sets.
 
 ## [0.8.32] - 2026-12-01
 

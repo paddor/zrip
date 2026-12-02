@@ -62,7 +62,9 @@ fuzz_target!(|payload: &[u8]| {
     if payload.len() > 64 * 1024 {
         return;
     }
-    for level in [1, 3] {
+    // L-7 and L-1 keep literals raw and pick the predefined sequence tables
+    // or the dictionary's.
+    for level in [-7, -1, 1, 3] {
         let frame = zrip::compress_with_dict(payload, level, &DICT).expect("zrip encode failed");
         check_paths(&frame, payload);
 
