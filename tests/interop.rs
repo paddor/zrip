@@ -1533,15 +1533,30 @@ fn dict_decoder_restores_tables_frames_replaced() {
     }
 }
 
-/// The sequence table modes of the first block's sequences, or `None` for a
-/// raw or RLE block or a block without sequences.
-fn first_sequence_modes(frame: &[u8]) -> Option<u8> {
+/// The sequence table modes of each block, or `None` for a raw or RLE block
+/// or a block without sequences.
+fn sequence_modes(frame: &[u8]) -> Vec<Option<u8>> {
     let header = zrip::frame::header::parse_frame_header(frame).unwrap();
-    let block = &frame[header.header_size..];
-    if (block[0] >> 1) & 3 != 2 {
-        return None;
+    let mut blocks = &frame[header.header_size..];
+    let mut modes = Vec::new();
+    loop {
+        let h = u32::from_le_bytes([blocks[0], blocks[1], blocks[2], 0]);
+        let (kind, size) = ((h >> 1) & 3, (h >> 3) as usize);
+        modes.push(
+            (kind == 2)
+                .then(|| block_sequence_modes(&blocks[3..]))
+                .flatten(),
+        );
+        blocks = &blocks[3 + if kind == 1 { 1 } else { size }..];
+        if h & 1 == 1 {
+            return modes;
+        }
     }
-    let lits = &block[3..];
+}
+
+/// The sequence table modes of compressed block `lits`, if it has
+/// sequences.
+fn block_sequence_modes(lits: &[u8]) -> Option<u8> {
     let (lits_type, size_format) = (lits[0] & 3, (lits[0] >> 2) & 3);
     let mut word = [0u8; 8];
     let n = lits.len().min(8);
@@ -1584,8 +1599,8 @@ fn dict_decoder_switches_sequence_table_sources() {
     let dict = zrip::dict::Dictionary::from_bytes(&dict_data).unwrap();
     let mut c1 = zstd::bulk::Compressor::with_dictionary(1, &dict_data).unwrap();
     let mut c3 = zstd::bulk::Compressor::with_dictionary(3, &dict_data).unwrap();
-    // zrip's fastest level writes predefined tables instead of repeating the
-    // dictionary's.
+    // zrip's fastest level repeats the dictionary's tables or writes the
+    // predefined ones, whichever cost less: about half each here.
     let mut z = zrip::CompressContext::with_dict(-7, dict.clone()).unwrap();
     // Many matches of spread lengths and offsets build their own FSE tables.
     let mut x = 0x9e37_79b9u32;
@@ -1621,7 +1636,7 @@ fn dict_decoder_switches_sequence_table_sources() {
     }
     let modes: Vec<[u8; 3]> = frames
         .iter()
-        .filter_map(|(f, _)| first_sequence_modes(f))
+        .filter_map(|(f, _)| sequence_modes(f)[0])
         .map(|m| [m >> 6, (m >> 4) & 3, (m >> 2) & 3])
         .collect();
     let repeats = |m: &[u8; 3]| m.iter().map(|&x| usize::from(x == 3)).sum::<usize>();
@@ -1650,6 +1665,76 @@ fn dict_decoder_switches_sequence_table_sources() {
         .unwrap();
     let inputs: Vec<u8> = frames.iter().flat_map(|(_, i)| i.clone()).collect();
     assert!(out == inputs);
+}
+
+/// JSON records of varied fields, `seed` picking them.
+fn json_records(n: usize, seed: u32) -> Vec<Vec<u8>> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9) | 1;
+    let mut next = move |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x % n
+    };
+    let words = ["alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa"];
+    (0..n)
+        .map(|_| {
+            let mut r = format!(
+                r#"{{"id":{},"user":"{}_{}","score":{}.{},"active":{},"tags":[""#,
+                next(1_000_000),
+                words[next(7) as usize],
+                next(1000),
+                next(100),
+                next(100),
+                next(2) == 1
+            );
+            let tags: Vec<&str> = (0..=next(4)).map(|_| words[next(7) as usize]).collect();
+            r += &tags.join("\",\"");
+            r += "\"],\"ts\":";
+            r += &(1_700_000_000 + next(10_000_000)).to_string();
+            r.push('}');
+            r.into_bytes()
+        })
+        .collect()
+}
+
+/// zrip's fastest level repeats the sequence tables of a dictionary trained
+/// on the data, from block to block, and C zstd decodes its frames.
+#[test]
+fn fastest_level_repeats_dictionary_sequence_tables() {
+    let records = json_records(2000, 1);
+    let sizes: Vec<usize> = records.iter().map(Vec::len).collect();
+    let mut dict_data = vec![0u8; 4096];
+    let n = zstd_safe::train_from_buffer(&mut dict_data, &records.concat(), &sizes).unwrap();
+    dict_data.truncate(n);
+    let dict = zrip::dict::Dictionary::from_bytes(&dict_data).unwrap();
+    let mut z = zrip::CompressContext::with_dict(-7, dict.clone()).unwrap();
+    let mut c = zstd::bulk::Decompressor::with_dictionary(&dict_data).unwrap();
+    let mut ctx = zrip::DecompressContext::with_dict(dict);
+
+    let messages: Vec<Vec<u8>> = (0..64).map(|i| json_records(8, 100 + i).concat()).collect();
+    let mut repeats = 0;
+    for (i, input) in messages.iter().enumerate() {
+        let frame = z.compress(input).unwrap().into_owned();
+        repeats += usize::from(sequence_modes(&frame)[0] == Some(0xfc));
+        assert!(
+            c.decompress(&frame, input.len()).unwrap() == *input,
+            "message {i}"
+        );
+        assert!(*ctx.decompress(&frame).unwrap() == input[..], "message {i}");
+    }
+    assert!(repeats > 48, "{repeats} of 64 messages repeat the tables");
+
+    let big = json_records(4000, 7).concat();
+    let frame = z.compress(&big).unwrap().into_owned();
+    let modes = sequence_modes(&frame);
+    // Blocks repeat the tables until offsets past the dictionary's codes
+    // take the predefined ones, and none repeats them after that.
+    let repeated = modes.iter().take_while(|&&m| m == Some(0xfc)).count();
+    assert!(repeated >= 2, "{modes:?}");
+    assert!(!modes[repeated..].contains(&Some(0xfc)), "{modes:?}");
+    assert!(c.decompress(&frame, big.len()).unwrap() == big);
+    assert!(*ctx.decompress(&frame).unwrap() == big[..]);
 }
 
 #[test]

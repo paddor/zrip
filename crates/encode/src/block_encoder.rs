@@ -124,13 +124,17 @@ pub(crate) struct DictEntropy {
     ll: Option<FseEncodeTable>,
     of: Option<FseEncodeTable>,
     ml: Option<FseEncodeTable>,
+    /// What repeating the sequence tables costs over the predefined ones,
+    /// when the dictionary has all three and they can cost less. Tables
+    /// with the predefined distributions, as zrip's trainer writes, cannot.
+    repeat_cost: Option<RepeatCost>,
 }
 
 impl DictEntropy {
     pub fn new(dict: &Dictionary) -> Arc<Self> {
         // Largest codes: 35 for literal lengths, 31 for offsets, 52 for
         // match lengths.
-        Arc::new(Self {
+        let mut entropy = Self {
             huffman: dict
                 .huf_table()
                 .and_then(|(dt, tl)| HuffmanEncodeTable::from_decode_table(dt, tl)),
@@ -143,12 +147,119 @@ impl DictEntropy {
             ml: dict
                 .ml_table()
                 .map(|(dt, al)| FseEncodeTable::from_decode_table(dt, al, 52)),
-        })
+            repeat_cost: None,
+        };
+        entropy.repeat_cost = entropy
+            .seq_tables()
+            .map(RepeatCost::new)
+            .filter(RepeatCost::can_win);
+        Arc::new(entropy)
     }
 
     /// The three sequence tables, when the dictionary has all of them.
     fn seq_tables(&self) -> Option<(&FseEncodeTable, &FseEncodeTable, &FseEncodeTable)> {
         Some((self.ll.as_ref()?, self.of.as_ref()?, self.ml.as_ref()?))
+    }
+
+    /// The three sequence tables, if they have a state for every code in
+    /// `packed` and code it in fewer bits than the predefined tables, by
+    /// estimate.
+    fn cheaper_seq_tables(
+        &self,
+        packed: &[PackedSeq],
+    ) -> Option<(&FseEncodeTable, &FseEncodeTable, &FseEncodeTable)> {
+        if self.repeat_cost.as_ref()?.beats_predefined(packed) {
+            self.seq_tables()
+        } else {
+            None
+        }
+    }
+}
+
+/// Cost of a code in a [`RepeatCost`] entry: the dictionary's minus the
+/// predefined table's, in 1/16 bits, plus this bias, so entries add up as
+/// unsigned numbers.
+const COST_BIAS: u64 = 256;
+
+/// [`RepeatCost`] entry of a code the dictionary's table has no state for:
+/// more than the entries of every code in a block add up to.
+const UNCOVERED: u64 = 1 << 40;
+
+/// Bits a dictionary's sequence tables take over the predefined tables, per
+/// code, so blocks that keep literals raw pick the cheaper ones without
+/// encoding both.
+struct RepeatCost {
+    /// [`COST_BIAS`] plus the cost difference per literal length, offset
+    /// and match length code, or [`UNCOVERED`].
+    code: [[u64; MAX_SYMBOLS]; 3],
+    /// The bits of the final states, the dictionary's minus the predefined,
+    /// in 1/16 bits.
+    final_states: i64,
+}
+
+impl RepeatCost {
+    fn new((ll, of, ml): (&FseEncodeTable, &FseEncodeTable, &FseEncodeTable)) -> Self {
+        let predefined = predefined_tables();
+        let pairs = [
+            (ll, &predefined.ll),
+            (of, &predefined.of),
+            (ml, &predefined.ml),
+        ];
+        let mut code = [[UNCOVERED; MAX_SYMBOLS]; 3];
+        for (costs, (dict, predefined)) in code.iter_mut().zip(pairs) {
+            for (s, cost) in costs.iter_mut().enumerate() {
+                if dict.present >> s & 1 == 1 {
+                    // The predefined offset table lacks codes past 28,
+                    // which no window reaches.
+                    let pred = if predefined.present >> s & 1 == 1 {
+                        predefined.bit_cost(s)
+                    } else {
+                        0
+                    };
+                    let diff = i64::from(dict.bit_cost(s)) - i64::from(pred);
+                    *cost = (COST_BIAS as i64 + diff) as u64;
+                }
+            }
+        }
+        let logs = |t: [&FseEncodeTable; 3]| t.iter().map(|t| i64::from(t.table_log)).sum::<i64>();
+        Self {
+            code,
+            final_states: 16
+                * (logs([ll, of, ml]) - logs([&predefined.ll, &predefined.of, &predefined.ml])),
+        }
+    }
+
+    /// Whether some block codes in fewer bits with the dictionary's tables:
+    /// some code or the final states take fewer bits there.
+    fn can_win(&self) -> bool {
+        self.final_states < 0 || self.code.iter().flatten().any(|&c| c < COST_BIAS)
+    }
+
+    /// The entries of the codes of `p`.
+    #[inline(always)]
+    fn seq(&self, p: &PackedSeq) -> u64 {
+        let [ll, of, ml] = &self.code;
+        ll[usize::from(p.ll_c) & (MAX_SYMBOLS - 1)]
+            + of[usize::from(p.of_c) & (MAX_SYMBOLS - 1)]
+            + ml[usize::from(p.ml_c) & (MAX_SYMBOLS - 1)]
+    }
+
+    /// Whether the dictionary's tables cover the codes of `packed` and,
+    /// by estimate, code them in fewer bits than the predefined tables.
+    fn beats_predefined(&self, packed: &[PackedSeq]) -> bool {
+        let total: u64 = packed.iter().map(|p| self.seq(p)).sum();
+        if total >= UNCOVERED {
+            return false;
+        }
+        // The last sequence's codes only pick the initial states, which the
+        // final states cost.
+        let Some(last) = packed.last() else {
+            return false;
+        };
+        let codes = (packed.len() - 1) as i64;
+        let diff = (total - self.seq(last)) as i64 - codes * 3 * COST_BIAS as i64;
+        // Ties keep the predefined tables, which are smaller to decode with.
+        diff + self.final_states < 0
     }
 }
 
@@ -206,7 +317,8 @@ pub(crate) struct BlockEncodeWorkspace {
     dict: Option<Arc<DictEntropy>>,
     /// Whether the decoder still holds the dictionary's FSE tables, for
     /// repeat mode. `encode_compressed_block` clears it once it codes a
-    /// block's sequences.
+    /// block's sequences, `encode_compressed_block_raw` once it codes them
+    /// with the predefined tables.
     dict_seq: bool,
 }
 
@@ -410,6 +522,16 @@ impl FseEncodeTable {
     /// Whether every symbol set in `seen` has a state.
     fn covers(&self, seen: u64) -> bool {
         seen & !self.present == 0
+    }
+
+    /// About the bits symbol `s` takes, in 1/16 bits, as C zstd's
+    /// `FSE_bitCost`: the most it takes, less a share for the states that
+    /// take a bit less.
+    fn bit_cost(&self, s: usize) -> u32 {
+        let delta_nb_bits = self.symbol_tt[s].delta_nb_bits;
+        let max_bits = (delta_nb_bits >> 16) + 1;
+        let below_max = (max_bits << 16).wrapping_sub(delta_nb_bits + self.table_size);
+        max_bits * 16 - ((below_max << 4) >> self.table_log)
     }
 
     /// Rebuilds the table from a normalized `distribution`, where -1 marks
@@ -963,21 +1085,45 @@ fn encode_compressed_block_raw_impl(
     workspace.lit_section.clear();
     encode_raw_literals_header(workspace.lit_len, &mut workspace.lit_section);
 
-    encode_seq_predefined(
-        &workspace.packed_seqs[..workspace.num_packed],
-        &mut workspace.pred_seq,
-        workspace.seq_freqs.extra_bits,
-    );
+    // While the decoder holds the dictionary's tables, blocks repeat them
+    // when they cost less than the predefined ones and have a state for
+    // every code: a far offset can need a code the dictionary never saw.
+    let packed = &workspace.packed_seqs[..workspace.num_packed];
+    let repeat = workspace
+        .dict
+        .as_deref()
+        .filter(|_| workspace.dict_seq)
+        .and_then(|dict| dict.cheaper_seq_tables(packed));
+    let seq_data = if let Some((ll, of, ml)) = repeat {
+        encode_seq_repeat(
+            packed,
+            ll,
+            of,
+            ml,
+            &mut workspace.repeat_seq,
+            workspace.seq_freqs.extra_bits,
+        );
+        &workspace.repeat_seq
+    } else {
+        encode_seq_predefined(
+            packed,
+            &mut workspace.pred_seq,
+            workspace.seq_freqs.extra_bits,
+        );
+        &workspace.pred_seq
+    };
 
-    let block_len = workspace.lit_section.len() + workspace.lit_len + workspace.pred_seq.len();
+    let block_len = workspace.lit_section.len() + workspace.lit_len + seq_data.len();
     if block_len + min_gain(src.len()) >= src.len() {
         *rep_offsets = saved_rep;
         return encode_raw_block(src, last, output);
     }
 
-    // The decoder now holds the predefined tables, so later blocks must not
-    // repeat the dictionary's.
-    workspace.dict_seq = false;
+    // After the predefined tables, later blocks must not repeat the
+    // dictionary's.
+    if repeat.is_none() {
+        workspace.dict_seq = false;
+    }
 
     let block_size = block_len as u32;
     let header = (block_size << 3) | 0x04 | if last { 1 } else { 0 };
@@ -986,7 +1132,7 @@ fn encode_compressed_block_raw_impl(
     output.push((header >> 16) as u8)?;
     output.extend_from_slice(&workspace.lit_section)?;
     output.extend_from_slice(&workspace.lit_buf[..workspace.lit_len])?;
-    output.extend_from_slice(&workspace.pred_seq)
+    output.extend_from_slice(seq_data)
 }
 
 /// Packs `sequences` for the entropy coders and gathers their `lit_total`
@@ -2662,5 +2808,181 @@ mod tests {
         assert_eq!(of_code(1), 0);
         assert_eq!(of_code(4), 2);
         assert_eq!(of_code(1 << 20), 20);
+    }
+
+    /// A dictionary whose FSE tables favor short literal runs, matches of
+    /// 4 to 18 bytes and offsets of 16 bytes to 8 KiB, as tables trained on
+    /// small records do. Offset codes from 21 on have no state.
+    fn trained_dict() -> Arc<DictEntropy> {
+        use zrip_core::fse::table_builder::serialize_fse_table_description as describe;
+        // `hot` codes share 2^`log` states but one for each other code
+        // under `absent`.
+        let dist = |n: usize, log: u8, hot: core::ops::Range<usize>, absent: usize| {
+            let mut d: Vec<i16> = (0..n).map(|c| i16::from(c < absent)).collect();
+            let rest = (1i16 << log) - d.iter().sum::<i16>();
+            let share = rest / hot.len() as i16;
+            for c in hot.clone() {
+                d[c] += share;
+            }
+            d[hot.start] += rest - share * hot.len() as i16;
+            d
+        };
+        let mut literals = [1u32; 256];
+        literals[usize::from(b'e')] = 40;
+        let huffman = HuffmanEncodeTable::from_histogram(&literals).unwrap();
+        let mut bytes = 0xEC30_A437u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.extend_from_slice(huffman.weights_description());
+        bytes.extend(describe(&dist(29, 8, 4..13, 21), 8));
+        bytes.extend(describe(&dist(53, 9, 1..16, 53), 9));
+        bytes.extend(describe(&dist(36, 9, 0..8, 36), 9));
+        for rep in [1u32, 4, 8] {
+            bytes.extend_from_slice(&rep.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[b'x'; 64]);
+        DictEntropy::new(&Dictionary::from_bytes(&bytes).unwrap())
+    }
+
+    /// A sequence packed as `pack_sequences_and_literals` packs it, with
+    /// offset value `ov`.
+    fn packed_seq(ll: u32, ml: u32, ov: u32) -> PackedSeq {
+        let (ll_c, ll_nb, ll_extra) = ll_split(ll);
+        let (ml_c, ml_nb, ml_extra) = ml_split(ml);
+        let of_c = of_code(ov);
+        PackedSeq {
+            extra_bits: u64::from(ll_extra)
+                | u64::from(ml_extra) << ll_nb
+                | u64::from(ov - (1 << of_c)) << (ll_nb + ml_nb),
+            ll_c,
+            ml_c,
+            of_c,
+            extra_nbits: (ll_nb + ml_nb) as u8 + of_c,
+        }
+    }
+
+    #[test]
+    fn repeat_cost_estimate_picks_the_smaller_section() {
+        let dict = trained_dict();
+        let (ll, of, ml) = dict.seq_tables().unwrap();
+        let mut x = KNUTH;
+        let mut next = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x % n
+        };
+        let mut repeats = 0;
+        let (mut rep, mut pred) = (Vec::new(), Vec::new());
+        for trial in 0..2000 {
+            let n = 1 + next([4, 16, 64, 400][trial % 4]) as usize;
+            // Lengths and offsets the dictionary favors, or spread ones.
+            let spread = trial % 2 == 0;
+            let packed: Vec<PackedSeq> = (0..n)
+                .map(|_| {
+                    if spread {
+                        packed_seq(next(300), 3 + next(200), 4 + next(60_000))
+                    } else {
+                        packed_seq(next(8), 4 + next(15), 19 + next(4000))
+                    }
+                })
+                .collect();
+            let extra_bits = packed.iter().map(|p| u64::from(p.extra_nbits)).sum();
+            let chosen = dict.cheaper_seq_tables(&packed).is_some();
+            encode_seq_repeat(&packed, ll, of, ml, &mut rep, extra_bits);
+            encode_seq_predefined(&packed, &mut pred, extra_bits);
+            let (won, lost) = if chosen {
+                (rep.len(), pred.len())
+            } else {
+                (pred.len(), rep.len())
+            };
+            repeats += usize::from(chosen);
+            // The estimate counts fractional bits; the sections end on a
+            // byte.
+            assert!(
+                won <= lost + 1,
+                "trial {trial}: {n} sequences, repeat {}, predefined {}",
+                rep.len(),
+                pred.len()
+            );
+        }
+        assert!((500..1500).contains(&repeats), "{repeats}");
+    }
+
+    #[test]
+    fn repeat_needs_a_state_for_every_code() {
+        let dict = trained_dict();
+        let mut packed: Vec<PackedSeq> = (0..100)
+            .map(|i| packed_seq(i % 8, 4 + i % 15, 100 + i))
+            .collect();
+        assert!(dict.cheaper_seq_tables(&packed).is_some());
+        // One far offset needs code 21.
+        packed.insert(50, packed_seq(0, 4, 3 << 20));
+        assert!(dict.cheaper_seq_tables(&packed).is_none());
+        // As the last sequence, it picks the initial state.
+        packed.remove(50);
+        packed.push(packed_seq(0, 4, 3 << 20));
+        assert!(dict.cheaper_seq_tables(&packed).is_none());
+    }
+
+    #[test]
+    fn predefined_dictionary_tables_skip_the_estimate() {
+        let fixture = include_bytes!("../../../tests/fixtures/corpus_dict_roundtrip.bin");
+        let len = u32::from_le_bytes([fixture[0], fixture[1], fixture[2], fixture[3]]) as usize;
+        let dict = DictEntropy::new(&Dictionary::from_bytes(&fixture[4..4 + len]).unwrap());
+        assert!(dict.seq_tables().is_some());
+        assert!(dict.repeat_cost.is_none());
+        assert!(trained_dict().repeat_cost.is_some());
+    }
+    /// The sequence table modes of the raw-literals block in `out`.
+    fn raw_literals_block_modes(out: &[u8]) -> u8 {
+        assert_eq!(block_header(out).1, 2, "compressed block");
+        let lits = &out[3..];
+        let (header, size) = match (lits[0] >> 2) & 3 {
+            0 | 2 => (1, usize::from(lits[0] >> 3)),
+            1 => (2, usize::from(lits[0] >> 4) | usize::from(lits[1]) << 4),
+            _ => (
+                3,
+                usize::from(lits[0] >> 4) | usize::from(lits[1]) << 4 | usize::from(lits[2]) << 12,
+            ),
+        };
+        let seqs = &lits[header + size..];
+        seqs[match seqs[0] {
+            0..128 => 1,
+            128..255 => 2,
+            255 => 3,
+        }]
+    }
+
+    #[test]
+    fn blocks_repeat_dictionary_tables_until_one_replaces_them() {
+        let mut ws = BlockEncodeWorkspace::new();
+        ws.start_frame(Some(trained_dict()), false);
+        let mut block = |sequences: &[Sequence]| {
+            let len: u32 = sequences
+                .iter()
+                .map(|s| s.literal_length + s.match_length)
+                .sum();
+            let src = skewed_literals(len as usize + 10);
+            let mut out = Vec::new();
+            encode_compressed_block_raw(&src, sequences, &mut [1, 4, 8], false, &mut out, &mut ws)
+                .unwrap();
+            raw_literals_block_modes(&out)
+        };
+        // Sequences the dictionary's tables favor.
+        let near: Vec<Sequence> = (0..100)
+            .map(|i| Sequence {
+                literal_length: i % 8,
+                offset: 100 + i,
+                match_length: 4 + i % 15,
+            })
+            .collect();
+        assert_eq!(block(&near), 0xfc);
+        assert_eq!(block(&near), 0xfc);
+        // A far offset needs a code the dictionary's table lacks, so the
+        // block writes the predefined tables, which the decoder then holds.
+        let mut far = near.clone();
+        far[50].offset = 3 << 20;
+        assert_eq!(block(&far), 0);
+        assert_eq!(block(&near), 0);
     }
 }

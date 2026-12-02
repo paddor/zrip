@@ -18,6 +18,16 @@
   20-41% faster (L-7: 0.21 us instead of 0.35 us, C zstd 0.17 us) and C
   zstd's frames 7-13% faster. A `FrameDecoder` built the tables again for
   every frame: it now decodes 64-byte frames in 0.34 us instead of 2.65 us.
+- Blocks that keep literals raw (L-7, and L-6 to L-1 on small inputs)
+  repeat a dictionary's sequence tables when they cost fewer bits than the
+  predefined ones, by an estimate built once per dictionary, as C zstd's
+  fast levels repeat them. With a 2 KiB dictionary trained by C zstd on
+  JSON records, L-7 frames shrink 4% at 256 bytes and 7-9% from 1 KiB up,
+  and L-6 to L-2 frames 5-11% from 256 bytes up. Encoding takes 2-6%
+  longer on x86-64 and up to 4% longer on AArch64. zrip decodes these
+  frames up to 6% faster on x86-64 and up to 7% slower on AArch64.
+  Dictionaries trained by zrip hold the predefined tables, so their frames
+  are unchanged.
 
 ## [0.8.32] - 2026-12-01
 
