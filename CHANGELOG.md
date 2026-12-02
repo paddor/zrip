@@ -26,8 +26,24 @@
   and L-6 to L-2 frames 5-11% from 256 bytes up. Encoding takes 2-6%
   longer on x86-64 and up to 4% longer on AArch64. zrip decodes these
   frames up to 6% faster on x86-64 and up to 7% slower on AArch64.
-  Dictionaries trained by zrip hold the predefined tables, so their frames
-  are unchanged.
+- Dictionaries zrip trains hold sequence tables trained on the samples
+  instead of the predefined ones. Greedy matching of the samples against
+  the content counts their codes, where C zstd compresses them, and each
+  table takes the accuracy log that codes them and their frames' final
+  states in the fewest bits, so small samples get small tables. On
+  held-out JSON, text, XML and source code slices of 64 bytes to 4 KiB,
+  L1 and L3 frames shrink up to 13%, L-7 frames up to 8%, and C zstd's
+  frames with the same dictionaries up to 14%; one case grows 1.1%. L1
+  and L3 encode 3-35% faster, as blocks repeat the dictionary's tables
+  instead of building their own, and 4 KiB frames decode up to 31%
+  faster. L-7 encodes up to 4% slower. Training takes 7-13% longer.
+- With a dictionary whose sequence tables can beat the predefined ones,
+  blocks that build no tables of their own pick between the two by
+  per-code costs instead of a rough estimate. Blocks build their own once
+  the dictionary's tables code them more than 10% and 48 bytes past their
+  entropy, down from 20% and 32 bytes: tables trained on short samples fit
+  longer inputs worse, and an 8 KiB L1 frame with a dictionary trained on
+  512-byte samples came out 1% larger than without the dictionary.
 
 ## [0.8.32] - 2026-12-01
 

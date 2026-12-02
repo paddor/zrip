@@ -150,7 +150,10 @@ level uses. `CompressContext::set_level()` prepares it again.
   search normally. Outside the tier, prefill per call. DFast always does this.
 
 `zrip-core` trains dictionaries with FastCOVER and writes the standard zstd
-dictionary format.
+dictionary format. Greedy matching of the samples against the content gives
+the entropy tables. Each FSE table gets the accuracy log that codes the
+samples' sequences and the final states of their blocks in the fewest bits,
+with a state for every code.
 
 ### Streaming (`streaming.rs`)
 

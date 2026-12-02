@@ -868,13 +868,15 @@ fn encode_compressed_block_impl(
     // As C zstd at its fast strategies: with valid repeat tables, up to 1000
     // sequences skip building custom ones, unless the repeat tables fit them
     // badly. Custom tables cost about the codes' order-0 entropy plus their
-    // descriptions, so within 20% and 32 bytes of it they rarely pay off.
+    // descriptions, so within 1/10 and 48 bytes of it they rarely pay off.
+    // Tables trained on short samples can fit longer blocks worse than
+    // that.
     let do_codes = policy.custom_tables
         && n >= 64
         && !(has_repeat
             && n < 1000
-            && workspace.repeat_seq.len() * 5
-                <= sequence_entropy_bytes(&workspace.seq_freqs, n) * 6 + 160);
+            && workspace.repeat_seq.len() * 10
+                <= sequence_entropy_bytes(&workspace.seq_freqs, n) * 11 + 480);
     let seq_data = if do_codes {
         let f = &workspace.seq_freqs;
         let ll_freq = f.ll.first_chunk::<36>().unwrap();
@@ -907,11 +909,22 @@ fn encode_compressed_block_impl(
             }
         }
     } else if has_repeat
-        && workspace.repeat_seq.len() * 6 <= predefined_estimate(&workspace.seq_freqs, n) * 5
+        && match workspace
+            .dict
+            .as_deref()
+            .and_then(|d| d.repeat_cost.as_ref())
+        {
+            Some(cost) => cost.beats_predefined(&workspace.packed_seqs[..workspace.num_packed]),
+            None => {
+                workspace.repeat_seq.len() * 6 <= predefined_estimate(&workspace.seq_freqs, n) * 5
+            }
+        }
     {
-        // The predefined tables rarely beat a dictionary's repeat tables, so
-        // they are only encoded when their estimate comes within 1/5 of the
-        // repeat section. The estimate is rough, so closer calls encode both.
+        // Per-code costs pick the dictionary's tables when they are cheaper.
+        // A dictionary without them holds the predefined distributions, or
+        // tables that rarely beat them, so the predefined tables are only
+        // encoded when their rough estimate comes within 1/5 of the repeat
+        // section.
         &workspace.repeat_seq
     } else {
         encode_seq_predefined(

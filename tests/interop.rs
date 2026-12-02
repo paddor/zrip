@@ -1737,6 +1737,50 @@ fn fastest_level_repeats_dictionary_sequence_tables() {
     assert!(*ctx.decompress(&frame).unwrap() == big[..]);
 }
 
+/// A dictionary zrip trains holds sequence tables trained on the samples:
+/// zrip's frames repeat them, at the fastest level too, and C zstd reads
+/// the dictionary and the frames of both encoders.
+#[cfg(feature = "dict_builder")]
+#[test]
+fn zrip_trained_dictionary_sequence_tables() {
+    let records = json_records(2000, 3);
+    let refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let params = zrip::dict::fastcover::FastCoverParams::default();
+    let content = zrip::dict::fastcover::select_segments(&refs, 4096, &params);
+    let dict_data = zrip::dict::finalize::finalize_dictionary(&content, &refs, 4096);
+    let dict = zrip::dict::Dictionary::from_bytes(&dict_data).unwrap();
+    let mut c_dec = zstd::bulk::Decompressor::with_dictionary(&dict_data).unwrap();
+    let mut z_dec = zrip::DecompressContext::with_dict(dict.clone());
+
+    let messages: Vec<Vec<u8>> = (0..64).map(|i| json_records(8, 500 + i).concat()).collect();
+    for level in [-7, 1, 3] {
+        let mut z = zrip::CompressContext::with_dict(level, dict.clone()).unwrap();
+        let mut repeats = 0;
+        for (i, input) in messages.iter().enumerate() {
+            let frame = z.compress(input).unwrap().into_owned();
+            repeats += usize::from(sequence_modes(&frame)[0] == Some(0xfc));
+            assert!(
+                c_dec.decompress(&frame, input.len()).unwrap() == *input,
+                "L{level} {i}"
+            );
+        }
+        assert!(
+            repeats > 56,
+            "L{level}: {repeats} of 64 messages repeat the tables"
+        );
+    }
+    for level in [-5, 1, 3] {
+        let mut c = zstd::bulk::Compressor::with_dictionary(level, &dict_data).unwrap();
+        for (i, input) in messages.iter().enumerate() {
+            let frame = c.compress(input).unwrap();
+            assert!(
+                *z_dec.decompress(&frame).unwrap() == input[..],
+                "C L{level} {i}"
+            );
+        }
+    }
+}
+
 #[test]
 fn compress_context_with_dict_c_cross_validate() {
     let (samples, dict_data) = make_dict_samples();
