@@ -227,6 +227,9 @@ Sequences are decoded and executed in the same pass.
 - **Tables.** Each FSE row holds the next state and the value's baseline and
   extra bits. Tables are fixed-size and masked, and bit counts are a 32-variant
   enum, so LLVM knows their range.
+  A block reads each table from the predefined set, the context dictionary's
+  tables or its own rows, as C zstd's `DDict` does. Only a block that mixes
+  sources copies rows into its own, once.
 - **Checks.** Three tests per sequence: the block limit, literals far enough
   from their end, and the offset. They imply the bounds of each copy's first
   chunk, so LLVM drops those checks. Anything unusual goes to a `#[cold]` exact

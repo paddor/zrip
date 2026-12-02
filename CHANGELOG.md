@@ -11,6 +11,13 @@
   0.24 us). Blocks under 7 bytes skip the match search and are stored raw,
   as in C zstd, so 2- to 6-byte frames encode 15-33% faster. Output is
   unchanged.
+- Dictionary frames decode faster with a reused `DecompressContext` or
+  `FrameDecoder`. Blocks read the dictionary's sequence tables in place
+  instead of copying them in for every frame. On 64-byte JSON frames with a
+  2 KiB dictionary trained by C zstd, a reused context decodes zrip's frames
+  20-41% faster (L-7: 0.21 us instead of 0.35 us, C zstd 0.17 us) and C
+  zstd's frames 7-13% faster. A `FrameDecoder` built the tables again for
+  every frame: it now decodes 64-byte frames in 0.34 us instead of 2.65 us.
 
 ## [0.8.32] - 2026-12-01
 
