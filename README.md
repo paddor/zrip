@@ -242,7 +242,7 @@ The size counts the dictionary header and tables, as in C zstd. Sizes under
 
 `FastCoverParams { k: 0, ..Default::default() }` tries segment sizes from 32
 to 2048 bytes on held-out samples and keeps the best. Small dictionaries gain
-most: up to 20% smaller frames with 2 KiB on JSON logs. Training takes 7-10
+most: up to 20% smaller frames with 2 KiB on JSON logs. Training takes 3-8
 times as long.
 
 ### Adaptive level

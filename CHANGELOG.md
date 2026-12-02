@@ -8,7 +8,9 @@
   zstd's `ZDICT_optimizeTrainFromBuffer_fastCover` does. It trains a
   dictionary on three in four samples for each size from 32 to 2048 bytes,
   and keeps the size whose dictionary codes the other samples in the fewest
-  bits, estimated by greedy matching. Training takes 7-10 times as long.
+  bits, estimated by greedy matching. The trials share one count of the
+  samples' d-mers. Training takes 3-8 times as long: on 64-100 KiB of
+  samples with a 2 KiB dictionary, 22-27 ms instead of 8-9 ms.
   On held-out JSON, text, XML and source code slices of 64 bytes to 4 KiB,
   frames with a 2 KiB dictionary shrink 4-5% on average, up to 20% on JSON
   logs, and grow 0.7% at most. With a 16 KiB dictionary they stay the same
