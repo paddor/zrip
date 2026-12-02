@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.33] - 2026-12-02
+
 ### Added
 
 - `FastCoverParams { k: 0, .. }` picks the segment size by trial, as C

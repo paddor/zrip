@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.14.7] - 2026-12-02
+
+- `finalize_dictionary` writes FSE tables trained on the samples, with a
+  state for every code and the accuracy log that codes the samples in the
+  fewest bits, instead of the predefined tables.
+- `FastCoverParams { k: 0, .. }` searches the segment size on held-out
+  samples. Its trials share one count of the samples' d-mers.
+- FastCOVER scores candidate segments from their own d-mer counts when
+  that reads fewer counts than prefix sums over all samples.
+
 ## [0.14.6] - 2026-12-01
 
 - `byte_histogram` counts data under 1 KiB into one table.
