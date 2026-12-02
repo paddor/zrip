@@ -153,7 +153,9 @@ level uses. `CompressContext::set_level()` prepares it again.
 dictionary format. Greedy matching of the samples against the content gives
 the entropy tables. Each FSE table gets the accuracy log that codes the
 samples' sequences and the final states of their blocks in the fewest bits,
-with a state for every code.
+with a state for every code. With `k` 0, FastCOVER trains a dictionary on
+three in four samples for each segment size and keeps the size whose
+dictionary codes the rest in the fewest bits.
 
 ### Streaming (`streaming.rs`)
 

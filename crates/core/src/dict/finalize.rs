@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 
 use crate::dict::{DICT_MAGIC, MIN_DICT_SIZE};
 use crate::fse::{
-    LL_BASELINE_TABLE, LL_MAX_SYMBOL, ML_BASELINE_TABLE, ML_MAX_SYMBOL, OF_MAX_SYMBOL,
+    LL_BASELINE_TABLE, LL_BITS_TABLE, LL_MAX_SYMBOL, ML_BASELINE_TABLE, ML_BITS_TABLE,
+    ML_MAX_SYMBOL, OF_MAX_SYMBOL,
 };
 use crate::fse::{LL_DEFAULT_ACCURACY, ML_DEFAULT_ACCURACY, OF_DEFAULT_ACCURACY};
 use crate::fse::{LL_DEFAULT_DIST, ML_DEFAULT_DIST, OF_DEFAULT_DIST};
@@ -137,6 +138,8 @@ struct SampleStats {
     /// Samples with sequences: each of their blocks ends on the states of
     /// the three tables.
     blocks: u64,
+    /// Extra bits of the sequences' lengths and offsets.
+    extra_bits: u64,
 }
 
 const LL_CODES: usize = LL_MAX_SYMBOL as usize + 1;
@@ -171,6 +174,7 @@ fn sample_stats(content: &[u8], samples: &[&[u8]], rep_offsets: [u32; 3]) -> Sam
         of: [0; OF_CODES],
         ml: [0; ML_CODES],
         blocks: 0,
+        extra_bits: 0,
     };
     let mut in_sample = alloc::vec![usize::MAX; 1 << SAMPLE_LOG];
     for sample in samples {
@@ -217,9 +221,17 @@ fn sample_stats(content: &[u8], samples: &[&[u8]], rep_offsets: [u32; 3]) -> Sam
                 continue;
             }
             let ov = offset_value(&mut rep, offset as u32, ll == 0);
-            stats.ll[code(&LL_BASELINE_TABLE, ll as u32)] += 1;
-            stats.ml[code(&ML_BASELINE_TABLE, len as u32)] += 1;
-            stats.of[(31 - ov.leading_zeros()) as usize] += 1;
+            let (ll_code, ml_code) = (
+                code(&LL_BASELINE_TABLE, ll as u32),
+                code(&ML_BASELINE_TABLE, len as u32),
+            );
+            let of_code = (31 - ov.leading_zeros()) as usize;
+            stats.ll[ll_code] += 1;
+            stats.ml[ml_code] += 1;
+            stats.of[of_code] += 1;
+            stats.extra_bits += u64::from(LL_BITS_TABLE[ll_code])
+                + u64::from(ML_BITS_TABLE[ml_code])
+                + of_code as u64;
             sequences = true;
             pos += len;
             literals_from = pos;
@@ -227,6 +239,29 @@ fn sample_stats(content: &[u8], samples: &[&[u8]], rep_offsets: [u32; 3]) -> Sam
         stats.blocks += u64::from(sequences);
     }
     stats
+}
+
+/// Estimated bits of `samples` compressed with `dict`, a dictionary
+/// [`finalize_dictionary`] built: the entropy of the literals and sequence
+/// codes that greedy matching against its content leaves, plus the extra
+/// bits.
+pub(crate) fn coded_bits(dict: &[u8], samples: &[&[u8]]) -> f64 {
+    let dict = super::Dictionary::from_bytes(dict).expect("a finalized dictionary");
+    let stats = sample_stats(dict.content(), samples, *dict.rep_offsets());
+    let entropy = |counts: &[u32]| {
+        let total = counts.iter().map(|&c| f64::from(c)).sum::<f64>();
+        counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|&c| f64::from(c) * (total / f64::from(c)).log2())
+            .sum::<f64>()
+    };
+    let literals = stats.literals.map(|c| c - 1);
+    entropy(&literals)
+        + entropy(&stats.ll)
+        + entropy(&stats.of)
+        + entropy(&stats.ml)
+        + stats.extra_bits as f64
 }
 
 /// Bytes `sample[i..]` has in common with the bytes `offset` back, in the

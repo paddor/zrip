@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `FastCoverParams { k: 0, .. }` picks the segment size by trial, as C
+  zstd's `ZDICT_optimizeTrainFromBuffer_fastCover` does. It trains a
+  dictionary on three in four samples for each size from 32 to 2048 bytes,
+  and keeps the size whose dictionary codes the other samples in the fewest
+  bits, estimated by greedy matching. Training takes 7-10 times as long.
+  On held-out JSON, text, XML and source code slices of 64 bytes to 4 KiB,
+  frames with a 2 KiB dictionary shrink 4-5% on average, up to 20% on JSON
+  logs, and grow 0.7% at most. With a 16 KiB dictionary they stay the same
+  on average and grow 2.7% at most. The default `k` stays 2048.
+
 ### Changed
 
 - Inputs of 0 and 1 bytes size their match tables to the input, as larger
@@ -44,6 +56,10 @@
   entropy, down from 20% and 32 bytes: tables trained on short samples fit
   longer inputs worse, and an 8 KiB L1 frame with a dictionary trained on
   512-byte samples came out 1% larger than without the dictionary.
+- FastCOVER scores candidate segments from their own d-mer counts when
+  that reads fewer counts than prefix sums over all samples. It picks the
+  same content 40-59% faster on 2-8 MiB of samples with a 16 KiB
+  dictionary, and as fast on smaller sample sets.
 
 ## [0.8.32] - 2026-12-01
 

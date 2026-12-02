@@ -712,3 +712,78 @@ fn small_dict_sizes_train_the_least_dictionary() {
         );
     }
 }
+
+/// JSON log lines whose fields take one of many long values each.
+#[cfg(feature = "dict_builder")]
+fn log_lines(n: usize, seed: u32) -> Vec<Vec<u8>> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9) | 1;
+    let mut next = move |n: u32| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x % n
+    };
+    // A made-up phrase of `words` words, the `i`th of a field.
+    let phrase = |field: u32, i: u32, words: u32| -> String {
+        let mut h = (field * 1000 + i + 1).wrapping_mul(0x9e37_79b9);
+        let mut out = String::new();
+        for w in 0..words {
+            if w > 0 {
+                out.push(' ');
+            }
+            for _ in 0..3 + h % 6 {
+                h ^= h >> 15;
+                h = h.wrapping_mul(0x2c1b_3c6d);
+                out.push(char::from(b'a' + (h % 26) as u8));
+            }
+        }
+        out
+    };
+    (0..n)
+        .map(|_| {
+            format!(
+                r#"{{"ts":{},"service":"{}","event":"{}","region":"{}","ua":"{}","status":{},"msg":"{}"}}"#,
+                1_764_615_600_000u64 + u64::from(next(1 << 30)),
+                phrase(0, next(12), 1),
+                phrase(1, next(16), 2),
+                phrase(2, next(10), 2),
+                phrase(3, next(10), 6),
+                [200, 304, 400, 429, 500][next(5) as usize],
+                phrase(4, next(20), 4),
+            )
+            .into_bytes()
+        })
+        .collect()
+}
+
+#[cfg(feature = "dict_builder")]
+#[test]
+fn segment_size_search_fits_many_field_values() {
+    use zrip::dict::fastcover::FastCoverParams;
+    use zrip::dict::train_dict_fastcover;
+    // One 2 KiB segment holds the values of a few lines; short ones hold
+    // the common values of every field.
+    let samples = log_lines(600, 1);
+    let held_out = log_lines(200, 2);
+    let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+    let coded = |dict: &zrip::Dictionary| -> usize {
+        held_out
+            .iter()
+            .map(|r| zrip::compress_with_dict(r, 1, dict).unwrap().len())
+            .sum()
+    };
+    let fixed = coded(&train_dict_fastcover(
+        &refs,
+        2048,
+        FastCoverParams::default(),
+    ));
+    let params = FastCoverParams {
+        k: 0,
+        ..FastCoverParams::default()
+    };
+    let searched = coded(&train_dict_fastcover(&refs, 2048, params));
+    assert!(
+        searched * 10 < fixed * 9,
+        "searched k: {searched} bytes, default k: {fixed} bytes"
+    );
+}
