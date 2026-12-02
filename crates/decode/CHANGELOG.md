@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.8.25] - 2026-12-02
+
+- Blocks read a dictionary's sequence tables in place instead of copying
+  them for every frame. `FrameDecoder` builds them once.
+
 ## [0.8.24] - 2026-12-01
 
 - The package includes the MIT `LICENSE` file.

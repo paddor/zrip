@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-02
+
+- Inputs of 0 and 1 bytes size their match tables to the input. Blocks
+  under 7 bytes skip the match search and are stored raw.
+- Blocks that keep literals raw repeat a dictionary's sequence tables when
+  per-code costs, built once per dictionary, say they are cheaper.
+- Blocks without tables of their own pick the dictionary's or the
+  predefined tables by per-code costs, and build their own once the
+  dictionary's tables code them more than 10% and 48 bytes past their
+  entropy.
+
 ## [0.10.9] - 2026-12-01
 
 - A prepared dictionary builds its encoder entropy tables once and shares
