@@ -1533,6 +1533,125 @@ fn dict_decoder_restores_tables_frames_replaced() {
     }
 }
 
+/// The sequence table modes of the first block's sequences, or `None` for a
+/// raw or RLE block or a block without sequences.
+fn first_sequence_modes(frame: &[u8]) -> Option<u8> {
+    let header = zrip::frame::header::parse_frame_header(frame).unwrap();
+    let block = &frame[header.header_size..];
+    if (block[0] >> 1) & 3 != 2 {
+        return None;
+    }
+    let lits = &block[3..];
+    let (lits_type, size_format) = (lits[0] & 3, (lits[0] >> 2) & 3);
+    let mut word = [0u8; 8];
+    let n = lits.len().min(8);
+    word[..n].copy_from_slice(&lits[..n]);
+    let word = u64::from_le_bytes(word);
+    let skip = if lits_type < 2 {
+        // Raw or RLE: a 1 to 3 byte header, then the bytes or the one byte.
+        let (len, size) = match size_format {
+            0 | 2 => (1, (word >> 3) & 0x1f),
+            1 => (2, (word >> 4) & 0xfff),
+            _ => (3, (word >> 4) & 0xf_ffff),
+        };
+        len + if lits_type == 0 { size as usize } else { 1 }
+    } else {
+        // Compressed: a 3 to 5 byte header, then the compressed size.
+        let (len, size) = match size_format {
+            0 | 1 => (3, (word >> 14) & 0x3ff),
+            2 => (4, (word >> 18) & 0x3fff),
+            _ => (5, (word >> 22) & 0x3_ffff),
+        };
+        len + size as usize
+    };
+    let seqs = &lits[skip..];
+    let count_len = match seqs[0] {
+        0 => return None,
+        1..128 => 1,
+        128..=254 => 2,
+        _ => 3,
+    };
+    Some(seqs[count_len])
+}
+
+/// A reused dictionary decoder reads each sequence table from the
+/// dictionary, the predefined tables or a block's own, as each frame picks,
+/// in any order.
+#[test]
+fn dict_decoder_switches_sequence_table_sources() {
+    use std::io::Read;
+    let (samples, dict_data) = make_dict_samples();
+    let dict = zrip::dict::Dictionary::from_bytes(&dict_data).unwrap();
+    let mut c1 = zstd::bulk::Compressor::with_dictionary(1, &dict_data).unwrap();
+    let mut c3 = zstd::bulk::Compressor::with_dictionary(3, &dict_data).unwrap();
+    // zrip's fastest level writes predefined tables instead of repeating the
+    // dictionary's.
+    let mut z = zrip::CompressContext::with_dict(-7, dict.clone()).unwrap();
+    // Many matches of spread lengths and offsets build their own FSE tables.
+    let mut x = 0x9e37_79b9u32;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as usize
+    };
+    let mut matches = |n: usize| -> Vec<u8> {
+        let mut out = b"seed".to_vec();
+        while out.len() < n {
+            let start = out.len() - 1 - next() % out.len().min(2000);
+            for k in 0..4 + next() % 60 {
+                out.push(out[start + k]);
+            }
+            for _ in 0..next() % 4 {
+                out.push(b'a' + (next() % 26) as u8);
+            }
+        }
+        out
+    };
+    let mut frames = Vec::new();
+    for (i, sample) in samples.iter().enumerate() {
+        let pair = [sample.clone(), samples[(i * 7 + 3) % samples.len()].clone()].concat();
+        frames.push((c3.compress(sample).unwrap(), sample.clone()));
+        frames.push((z.compress(sample).unwrap().into_owned(), sample.clone()));
+        frames.push((c1.compress(&pair).unwrap(), pair));
+        if i % 10 == 0 {
+            let input = matches(16 * 1024);
+            frames.push((c1.compress(&input).unwrap(), input));
+        }
+    }
+    let modes: Vec<[u8; 3]> = frames
+        .iter()
+        .filter_map(|(f, _)| first_sequence_modes(f))
+        .map(|m| [m >> 6, (m >> 4) & 3, (m >> 2) & 3])
+        .collect();
+    let repeats = |m: &[u8; 3]| m.iter().map(|&x| usize::from(x == 3)).sum::<usize>();
+    assert!(modes.iter().any(|m| repeats(m) == 3), "{modes:?}");
+    assert!(
+        modes.iter().any(|m| (1..3).contains(&repeats(m))),
+        "{modes:?}"
+    );
+    assert!(modes.contains(&[0, 0, 0]), "{modes:?}");
+    assert!(modes.contains(&[2, 2, 2]), "{modes:?}");
+
+    let mut ctx = zrip::DecompressContext::with_dict(dict.clone());
+    let mut buf = vec![0u8; 1 << 16];
+    for (i, (frame, input)) in frames.iter().enumerate() {
+        if i % 2 == 0 {
+            assert!(*ctx.decompress(frame).unwrap() == input[..], "frame {i}");
+        } else {
+            let n = ctx.decompress_to_slice(frame, &mut buf).unwrap();
+            assert!(buf[..n] == input[..], "frame {i}");
+        }
+    }
+    let stream: Vec<u8> = frames.iter().flat_map(|(f, _)| f.clone()).collect();
+    let mut out = Vec::new();
+    zrip::FrameDecoder::with_dict(stream.as_slice(), dict)
+        .read_to_end(&mut out)
+        .unwrap();
+    let inputs: Vec<u8> = frames.iter().flat_map(|(_, i)| i.clone()).collect();
+    assert!(out == inputs);
+}
+
 #[test]
 fn compress_context_with_dict_c_cross_validate() {
     let (samples, dict_data) = make_dict_samples();

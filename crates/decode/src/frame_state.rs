@@ -103,6 +103,9 @@ pub(crate) struct FrameState {
     /// Output of the current frame so far.
     frame_bytes: u64,
     dict: Option<Dictionary>,
+    /// A frame started with `dict`, so the next one builds its tables once
+    /// for all later frames.
+    dict_frame_started: bool,
     /// Window history, then the current block's output from `block_start`,
     /// up to `history_len`. Blocks decode straight into it, so their output
     /// needs no copy. Bytes past `history_len` are room earlier blocks
@@ -133,6 +136,7 @@ impl FrameState {
             frame_content_size: None,
             frame_bytes: 0,
             dict,
+            dict_frame_started: false,
             history: Vec::new(),
             history_len: 0,
             block_start: 0,
@@ -211,26 +215,22 @@ impl FrameState {
         self.hasher = header.content_checksum.then(|| Xxh64State::new(0));
 
         if let Some(ref d) = self.dict {
-            self.rep_offsets = *d.rep_offsets();
             append(&mut self.history, &mut self.history_len, d.content());
-            self.seq_tables.reset_default();
-            self.seq_tables.load_dict(d);
-            self.ws.seq_tables_replaced();
-            self.ws.reset_huffman_state();
-            if let Some((t, l)) = d.huf_table() {
-                self.ws.huf_table.clear();
-                self.ws.huf_table.extend_from_slice(t);
-                self.ws.huf_table_log = l;
-                self.ws.huf_valid = true;
-                self.ws.huffman_table_replaced();
+            // A decoder made for one frame loads the dictionary's tables
+            // into its own, which allocates nothing; from the second frame
+            // on, frames read tables built once.
+            if self.ws.cached_dict_tables.is_none() {
+                if self.dict_frame_started {
+                    self.ws.cache_dict(d);
+                }
+                self.dict_frame_started = true;
             }
-        } else {
-            // A frame starts without repeat tables. Predefined and
-            // compressed modes rebuild what they use, as in one-shot decoding.
-            self.rep_offsets = [1, 4, 8];
-            self.seq_tables.clear_repeat_flags();
-            self.ws.reset_huffman_state();
         }
+        // As in one-shot decoding: the dictionary's tables and repeat
+        // offsets, or none.
+        self.rep_offsets =
+            crate::initial_sequence_state(&mut self.seq_tables, &mut self.ws, self.dict.as_ref());
+        crate::initial_huffman_state(&mut self.ws, self.dict.as_ref());
         self.block_start = self.history_len;
 
         // A known content size bounds the history, so reserve it once
@@ -456,7 +456,8 @@ impl FrameState {
             let result = decode_sequences_dispatch_room(
                 seq_data,
                 num_sequences,
-                self.seq_tables.for_block(),
+                self.seq_tables
+                    .for_block(self.ws.cached_dict_tables.as_deref()),
                 &mut self.rep_offsets,
                 lits_at.resolve(block_data, &self.ws.literal_buf),
                 &mut self.history,

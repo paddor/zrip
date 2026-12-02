@@ -21,27 +21,34 @@ use zrip_core::hint::likely;
 /// The literal length, offset and match length tables, kept across blocks
 /// for repeat mode.
 ///
-/// A predefined table is not copied in: blocks read it from [`PREDEFINED`]
-/// (see [`for_block`](Self::for_block)), so a new decoder fills no tables.
+/// Each table is read from [`PREDEFINED`], from the context dictionary's
+/// tables, or from its own rows (see [`for_block`](Self::for_block)), so
+/// neither a new decoder nor a dictionary frame copies rows in.
 pub(crate) struct SequenceDecodeTables {
-    /// Literal length table, unless `ll_kind` is `Shared`.
+    /// Literal length rows, read when `ll_source` is `Own`.
     pub(crate) ll_table: SeqTable,
     /// Accuracy log of the literal length table: 0 in RLE mode, at most 9.
     pub(crate) ll_accuracy: u8,
-    /// Which literal length table is in use, and where it is.
-    pub(crate) ll_kind: SequenceTableKind,
-    /// Offset code table, unless `of_kind` is `Shared`.
+    /// Where the literal length table is.
+    pub(crate) ll_source: TableSource,
+    /// The shared table `ll_table` holds a copy of, if any.
+    pub(crate) ll_rows: OwnRows,
+    /// Offset code rows, read when `of_source` is `Own`.
     pub(crate) of_table: SeqTable,
     /// Accuracy log of the offset code table: 0 in RLE mode, at most 8.
     pub(crate) of_accuracy: u8,
-    /// As `ll_kind`, for offsets.
-    pub(crate) of_kind: SequenceTableKind,
-    /// Match length table, unless `ml_kind` is `Shared`.
+    /// As `ll_source`, for offsets.
+    pub(crate) of_source: TableSource,
+    /// As `ll_rows`, for offsets.
+    pub(crate) of_rows: OwnRows,
+    /// Match length rows, read when `ml_source` is `Own`.
     pub(crate) ml_table: SeqTable,
     /// Accuracy log of the match length table: 0 in RLE mode, at most 9.
     pub(crate) ml_accuracy: u8,
-    /// As `ll_kind`, for match lengths.
-    pub(crate) ml_kind: SequenceTableKind,
+    /// As `ll_source`, for match lengths.
+    pub(crate) ml_source: TableSource,
+    /// As `ll_rows`, for match lengths.
+    pub(crate) ml_rows: OwnRows,
     /// The literal length table was set in this frame or by its
     /// dictionary, so repeat mode may use it.
     pub(crate) ll_set: bool,
@@ -58,42 +65,49 @@ impl Clone for SequenceDecodeTables {
         tables
     }
 
-    /// Copies the tables in place through `SeqTable::clone_from`, which
-    /// copies only the rows in use, and skips shared predefined tables.
-    /// The derived version would build a full temporary copy first.
+    /// Copies the own tables in place through `SeqTable::clone_from`, which
+    /// copies only the rows in use, and the modes of the others. A table
+    /// read from elsewhere keeps the rows it holds. The derived version
+    /// would build a full temporary copy first.
     fn clone_from(&mut self, source: &Self) {
-        if source.ll_kind != SequenceTableKind::Shared {
+        if source.ll_source == TableSource::Own {
+            self.ll_rows = OwnRows::Other;
             self.ll_table.clone_from(&source.ll_table);
         }
-        self.ll_accuracy = source.ll_accuracy;
-        self.ll_kind = source.ll_kind;
-        if source.of_kind != SequenceTableKind::Shared {
+        if source.of_source == TableSource::Own {
+            self.of_rows = OwnRows::Other;
             self.of_table.clone_from(&source.of_table);
         }
-        self.of_accuracy = source.of_accuracy;
-        self.of_kind = source.of_kind;
-        if source.ml_kind != SequenceTableKind::Shared {
+        if source.ml_source == TableSource::Own {
+            self.ml_rows = OwnRows::Other;
             self.ml_table.clone_from(&source.ml_table);
         }
-        self.ml_accuracy = source.ml_accuracy;
-        self.ml_kind = source.ml_kind;
-        self.ll_set = source.ll_set;
-        self.of_set = source.of_set;
-        self.ml_set = source.ml_set;
+        self.copy_modes(source);
     }
 }
 
-/// What a sequence table holds.
+/// Where a block reads a sequence table from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SequenceTableKind {
-    /// The RFC 8878 predefined table, read from [`PREDEFINED`]. The own
-    /// table holds something else.
-    Shared,
-    /// The predefined table, copied into the own table for a block that
-    /// mixes it with other tables.
+pub(crate) enum TableSource {
+    /// The RFC 8878 predefined table, in [`PREDEFINED`].
     Predefined,
-    /// An RLE, FSE-compressed or dictionary table.
+    /// The context dictionary's table, built once per context.
+    Dict,
+    /// The own rows: an RLE or FSE-compressed table, or a dictionary's
+    /// table loaded without a context.
+    Own,
+}
+
+/// Which shared table the own rows of a table not read from them hold, so
+/// a block that mixes sources copies those rows in once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnRows {
+    /// Neither: zeroed rows, or a table a block built.
     Other,
+    /// The predefined table.
+    Predefined,
+    /// The context dictionary's table.
+    Dict,
 }
 
 /// The RFC 8878 predefined tables, built at compile time and shared by
@@ -101,13 +115,16 @@ pub(crate) enum SequenceTableKind {
 pub(crate) static PREDEFINED: SequenceDecodeTables = SequenceDecodeTables {
     ll_table: SeqTable::predefined_ll(),
     ll_accuracy: LL_DEFAULT_ACCURACY,
-    ll_kind: SequenceTableKind::Predefined,
+    ll_source: TableSource::Own,
+    ll_rows: OwnRows::Other,
     of_table: SeqTable::predefined_of(),
     of_accuracy: OF_DEFAULT_ACCURACY,
-    of_kind: SequenceTableKind::Predefined,
+    of_source: TableSource::Own,
+    of_rows: OwnRows::Other,
     ml_table: SeqTable::predefined_ml(),
     ml_accuracy: ML_DEFAULT_ACCURACY,
-    ml_kind: SequenceTableKind::Predefined,
+    ml_source: TableSource::Own,
+    ml_rows: OwnRows::Other,
     ll_set: true,
     of_set: true,
     ml_set: true,
@@ -120,13 +137,16 @@ impl SequenceDecodeTables {
         Self {
             ll_table: SeqTable::empty(0),
             ll_accuracy: LL_DEFAULT_ACCURACY,
-            ll_kind: SequenceTableKind::Shared,
+            ll_source: TableSource::Predefined,
+            ll_rows: OwnRows::Other,
             of_table: SeqTable::empty(0),
             of_accuracy: OF_DEFAULT_ACCURACY,
-            of_kind: SequenceTableKind::Shared,
+            of_source: TableSource::Predefined,
+            of_rows: OwnRows::Other,
             ml_table: SeqTable::empty(0),
             ml_accuracy: ML_DEFAULT_ACCURACY,
-            ml_kind: SequenceTableKind::Shared,
+            ml_source: TableSource::Predefined,
+            ml_rows: OwnRows::Other,
             ll_set: false,
             of_set: false,
             ml_set: false,
@@ -136,13 +156,13 @@ impl SequenceDecodeTables {
     /// Restores the predefined tables and clears the repeat flags. Copies
     /// nothing.
     pub(crate) fn reset_default(&mut self) {
-        self.ll_kind = predefined_kind(self.ll_kind);
+        self.ll_source = TableSource::Predefined;
         self.ll_accuracy = LL_DEFAULT_ACCURACY;
         self.ll_set = false;
-        self.of_kind = predefined_kind(self.of_kind);
+        self.of_source = TableSource::Predefined;
         self.of_accuracy = OF_DEFAULT_ACCURACY;
         self.of_set = false;
-        self.ml_kind = predefined_kind(self.ml_kind);
+        self.ml_source = TableSource::Predefined;
         self.ml_accuracy = ML_DEFAULT_ACCURACY;
         self.ml_set = false;
     }
@@ -155,60 +175,132 @@ impl SequenceDecodeTables {
         self.ml_set = false;
     }
 
-    /// Installs the sequence tables `dict` carries. Marks them as not
-    /// predefined, so Predefined_Mode switches back to the shared table.
+    /// Takes the sources, accuracy logs and repeat flags of `source`, but
+    /// not its rows.
+    pub(crate) fn copy_modes(&mut self, source: &Self) {
+        self.ll_source = source.ll_source;
+        self.ll_accuracy = source.ll_accuracy;
+        self.ll_set = source.ll_set;
+        self.of_source = source.of_source;
+        self.of_accuracy = source.of_accuracy;
+        self.of_set = source.of_set;
+        self.ml_source = source.ml_source;
+        self.ml_accuracy = source.ml_accuracy;
+        self.ml_set = source.ml_set;
+    }
+
+    /// Loads the sequence tables `dict` carries into the own rows, for a
+    /// frame without a context.
     pub(crate) fn load_dict(&mut self, dict: &zrip_core::dict::Dictionary) {
         if let Some((t, l)) = dict.of_table() {
+            self.of_rows = OwnRows::Other;
             self.of_table.load_of(t);
             self.of_accuracy = l;
-            self.of_kind = SequenceTableKind::Other;
+            self.of_source = TableSource::Own;
             self.of_set = true;
         }
         if let Some((t, l)) = dict.ml_table() {
+            self.ml_rows = OwnRows::Other;
             self.ml_table.load_ml(t);
             self.ml_accuracy = l;
-            self.ml_kind = SequenceTableKind::Other;
+            self.ml_source = TableSource::Own;
             self.ml_set = true;
         }
         if let Some((t, l)) = dict.ll_table() {
+            self.ll_rows = OwnRows::Other;
             self.ll_table.load_ll(t);
             self.ll_accuracy = l;
-            self.ll_kind = SequenceTableKind::Other;
+            self.ll_source = TableSource::Own;
             self.ll_set = true;
         }
     }
 
-    /// The tables a block decodes with. With only predefined tables, the
-    /// shared [`PREDEFINED`]; otherwise these, after copying in the rows
-    /// of any shared predefined table, 64 at most.
+    /// Starts a frame on the context dictionary's tables `dict`, as
+    /// [`load_dict`](Self::load_dict) built them. Copies no rows: blocks
+    /// read `dict` until they replace its tables.
+    pub(crate) fn start_dict_frame(&mut self, dict: &Self) {
+        let source = |own| {
+            if own {
+                TableSource::Dict
+            } else {
+                TableSource::Predefined
+            }
+        };
+        self.ll_set = dict.ll_source == TableSource::Own;
+        self.ll_source = source(self.ll_set);
+        self.ll_accuracy = dict.ll_accuracy;
+        self.of_set = dict.of_source == TableSource::Own;
+        self.of_source = source(self.of_set);
+        self.of_accuracy = dict.of_accuracy;
+        self.ml_set = dict.ml_source == TableSource::Own;
+        self.ml_source = source(self.ml_set);
+        self.ml_accuracy = dict.ml_accuracy;
+    }
+
+    /// The tables a block decodes with: the shared [`PREDEFINED`], or the
+    /// context dictionary's `dict`, when every table is there; otherwise
+    /// these, after copying in the rows of the predefined and dictionary
+    /// tables they read but do not hold yet.
     #[inline]
-    pub(crate) fn for_block(&mut self) -> &Self {
-        use SequenceTableKind::{Other, Predefined, Shared};
-        if self.ll_kind != Other && self.of_kind != Other && self.ml_kind != Other {
+    pub(crate) fn for_block<'a>(&'a mut self, dict: Option<&'a Self>) -> &'a Self {
+        use TableSource::{Dict, Predefined};
+        let sources = [self.ll_source, self.of_source, self.ml_source];
+        if sources == [Predefined; 3] {
             return &PREDEFINED;
         }
-        if self.ll_kind == Shared {
-            self.ll_table.clone_from(&PREDEFINED.ll_table);
-            self.ll_kind = Predefined;
+        if let Some(dict) = dict
+            && sources == [Dict; 3]
+        {
+            return dict;
         }
-        if self.of_kind == Shared {
-            self.of_table.clone_from(&PREDEFINED.of_table);
-            self.of_kind = Predefined;
-        }
-        if self.ml_kind == Shared {
-            self.ml_table.clone_from(&PREDEFINED.ml_table);
-            self.ml_kind = Predefined;
-        }
+        let dict = dict.map(|d| [&d.ll_table, &d.of_table, &d.ml_table]);
+        fill_rows(
+            &mut self.ll_table,
+            &mut self.ll_rows,
+            self.ll_source,
+            &PREDEFINED.ll_table,
+            dict.map(|d| d[0]),
+        );
+        fill_rows(
+            &mut self.of_table,
+            &mut self.of_rows,
+            self.of_source,
+            &PREDEFINED.of_table,
+            dict.map(|d| d[1]),
+        );
+        fill_rows(
+            &mut self.ml_table,
+            &mut self.ml_rows,
+            self.ml_source,
+            &PREDEFINED.ml_table,
+            dict.map(|d| d[2]),
+        );
         self
     }
 }
 
-/// The kind a table takes in Predefined_Mode: a copied predefined table
-/// stays, anything else switches to the shared one.
-fn predefined_kind(kind: SequenceTableKind) -> SequenceTableKind {
-    match kind {
-        SequenceTableKind::Other => SequenceTableKind::Shared,
-        kept => kept,
+/// Copies the rows of a table read from `PREDEFINED` or the dictionary
+/// into its own `table`, unless `rows` says it holds them. Its predefined
+/// table has 64 rows at most, a dictionary's up to 512.
+#[inline]
+fn fill_rows(
+    table: &mut SeqTable,
+    rows: &mut OwnRows,
+    source: TableSource,
+    predefined: &SeqTable,
+    dict: Option<&SeqTable>,
+) {
+    let (wanted, from) = match source {
+        TableSource::Own => return,
+        TableSource::Predefined => (OwnRows::Predefined, predefined),
+        TableSource::Dict => (
+            OwnRows::Dict,
+            dict.expect("only a context with a dictionary reads its tables"),
+        ),
+    };
+    if *rows != wanted {
+        table.clone_from(from);
+        *rows = wanted;
     }
 }
 
@@ -317,21 +409,13 @@ fn parse_sequence_tables_ws_impl(
     // Without repeat mode, the tables depend only on these bytes, so the
     // bytes can key a cache.
     let cacheable = ll_mode != 3 && of_mode != 3 && ml_mode != 3;
-    // Any mode but repeat replaces a table, so the tables no longer match
-    // the dictionary's.
-    if ll_mode != 3 || of_mode != 3 || ml_mode != 3 {
-        ws.seq_is_dict = false;
-    }
-
     if cacheable
         && let Some(cached) = &ws.seq_table_cache
         && data.len() >= ws.seq_table_header.len()
         && data[..ws.seq_table_header.len()] == ws.seq_table_header
     {
         if ws.seq_table_cache_tables_current {
-            prev.ll_set = cached.ll_set;
-            prev.of_set = cached.of_set;
-            prev.ml_set = cached.ml_set;
+            prev.copy_modes(cached);
         } else {
             prev.clone_from(cached.as_ref());
             ws.seq_table_cache_tables_current = true;
@@ -347,7 +431,7 @@ fn parse_sequence_tables_ws_impl(
 
     match ll_mode {
         0 => {
-            prev.ll_kind = predefined_kind(prev.ll_kind);
+            prev.ll_source = TableSource::Predefined;
             prev.ll_accuracy = LL_DEFAULT_ACCURACY;
             prev.ll_set = true;
         }
@@ -356,6 +440,7 @@ fn parse_sequence_tables_ws_impl(
             if sym >= LL_BITS_TABLE.len() {
                 return Err(DecompressError::CorruptSequences);
             }
+            prev.ll_rows = OwnRows::Other;
             prev.ll_table.set_single(FseSeqDecodeEntry {
                 base_line: 0,
                 num_bits: 0,
@@ -363,7 +448,7 @@ fn parse_sequence_tables_ws_impl(
                 baseline_value: LL_BASELINE_TABLE[sym],
             });
             prev.ll_accuracy = 0;
-            prev.ll_kind = SequenceTableKind::Other;
+            prev.ll_source = TableSource::Own;
             prev.ll_set = true;
         }
         2 => {
@@ -372,9 +457,10 @@ fn parse_sequence_tables_ws_impl(
             if acc > LL_MAX_ACCURACY_LOG {
                 return Err(DecompressError::BadFseTable);
             }
+            prev.ll_rows = OwnRows::Other;
             prev.ll_table.build_ll(&ws.fse_dist, acc)?;
             prev.ll_accuracy = acc;
-            prev.ll_kind = SequenceTableKind::Other;
+            prev.ll_source = TableSource::Own;
             prev.ll_set = true;
         }
         _ => {
@@ -386,7 +472,7 @@ fn parse_sequence_tables_ws_impl(
 
     match of_mode {
         0 => {
-            prev.of_kind = predefined_kind(prev.of_kind);
+            prev.of_source = TableSource::Predefined;
             prev.of_accuracy = OF_DEFAULT_ACCURACY;
             prev.of_set = true;
         }
@@ -396,6 +482,7 @@ fn parse_sequence_tables_ws_impl(
             if sym > 31 {
                 return Err(DecompressError::CorruptSequences);
             }
+            prev.of_rows = OwnRows::Other;
             prev.of_table.set_single(FseSeqDecodeEntry {
                 base_line: 0,
                 num_bits: 0,
@@ -403,7 +490,7 @@ fn parse_sequence_tables_ws_impl(
                 baseline_value: 1u32 << sym,
             });
             prev.of_accuracy = 0;
-            prev.of_kind = SequenceTableKind::Other;
+            prev.of_source = TableSource::Own;
             prev.of_set = true;
         }
         2 => {
@@ -412,9 +499,10 @@ fn parse_sequence_tables_ws_impl(
             if acc > OF_MAX_ACCURACY_LOG {
                 return Err(DecompressError::BadFseTable);
             }
+            prev.of_rows = OwnRows::Other;
             prev.of_table.build_of(&ws.fse_dist, acc)?;
             prev.of_accuracy = acc;
-            prev.of_kind = SequenceTableKind::Other;
+            prev.of_source = TableSource::Own;
             prev.of_set = true;
         }
         _ => {
@@ -426,7 +514,7 @@ fn parse_sequence_tables_ws_impl(
 
     match ml_mode {
         0 => {
-            prev.ml_kind = predefined_kind(prev.ml_kind);
+            prev.ml_source = TableSource::Predefined;
             prev.ml_accuracy = ML_DEFAULT_ACCURACY;
             prev.ml_set = true;
         }
@@ -435,6 +523,7 @@ fn parse_sequence_tables_ws_impl(
             if sym >= ML_BITS_TABLE.len() {
                 return Err(DecompressError::CorruptSequences);
             }
+            prev.ml_rows = OwnRows::Other;
             prev.ml_table.set_single(FseSeqDecodeEntry {
                 base_line: 0,
                 num_bits: 0,
@@ -442,7 +531,7 @@ fn parse_sequence_tables_ws_impl(
                 baseline_value: ML_BASELINE_TABLE[sym],
             });
             prev.ml_accuracy = 0;
-            prev.ml_kind = SequenceTableKind::Other;
+            prev.ml_source = TableSource::Own;
             prev.ml_set = true;
         }
         2 => {
@@ -451,9 +540,10 @@ fn parse_sequence_tables_ws_impl(
             if acc > ML_MAX_ACCURACY_LOG {
                 return Err(DecompressError::BadFseTable);
             }
+            prev.ml_rows = OwnRows::Other;
             prev.ml_table.build_ml(&ws.fse_dist, acc)?;
             prev.ml_accuracy = acc;
-            prev.ml_kind = SequenceTableKind::Other;
+            prev.ml_source = TableSource::Own;
             prev.ml_set = true;
         }
         _ => {

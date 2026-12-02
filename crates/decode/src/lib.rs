@@ -133,8 +133,8 @@ pub(crate) struct BlockDecodeWorkspace {
     pub seq_table_header: Vec<u8>,
     /// The tables `seq_table_header` decodes to.
     pub seq_table_cache: Option<Box<SequenceDecodeTables>>,
-    /// The live tables still equal `seq_table_cache`, so a cache hit copies
-    /// only the repeat flags.
+    /// The own rows of the tables `seq_table_cache` builds still equal its
+    /// rows, so a cache hit copies only the modes.
     pub seq_table_cache_tables_current: bool,
     /// A table description was parsed since the workspace was made, so the
     /// next one fills `seq_table_cache`. A one-shot call that decodes one
@@ -146,12 +146,10 @@ pub(crate) struct BlockDecodeWorkspace {
     pub cached_dict_rep: [u32; 3],
     /// The context dictionary's Huffman table and table log.
     pub cached_dict_huf: Option<(Vec<HuffmanDecodeEntry>, u8)>,
-    /// `huf_table` and `seq_tables` still hold the cached dictionary's
-    /// tables, unchanged since a frame restored them, so the next frame
-    /// needs no copy. Every write to them clears these.
+    /// `huf_table` still holds the cached dictionary's table, unchanged
+    /// since a frame restored it, so the next frame needs no copy. Every
+    /// write to it clears this.
     pub huf_is_dict: bool,
-    /// See `huf_is_dict`.
-    pub seq_is_dict: bool,
 }
 
 impl BlockDecodeWorkspace {
@@ -185,7 +183,6 @@ impl BlockDecodeWorkspace {
             cached_dict_rep: [1, 4, 8],
             cached_dict_huf: None,
             huf_is_dict: false,
-            seq_is_dict: false,
         }
     }
 
@@ -207,9 +204,8 @@ impl BlockDecodeWorkspace {
 
     /// Records that the live sequence tables were replaced and no longer
     /// match `seq_table_cache`, so the next cache hit copies the cached
-    /// tables instead of only their repeat flags.
+    /// tables instead of only their modes.
     pub(crate) fn seq_tables_replaced(&mut self) {
-        self.seq_is_dict = false;
         self.seq_table_cache_tables_current = false;
     }
 
@@ -685,26 +681,7 @@ fn decompress_frame_with_header<O: FrameOutput>(
 
     let mut seq_tables = None;
     let mut rep_offsets = [1u32, 4, 8];
-    ws.reset_huffman_state();
-    if let Some((ref t, l)) = ws.cached_dict_huf {
-        // Frames that only reuse the dictionary's table leave it in place.
-        if !ws.huf_is_dict {
-            ws.huf_table.clear();
-            ws.huf_table.extend_from_slice(t);
-            ws.huffman_table_replaced();
-            ws.huf_is_dict = true;
-        }
-        ws.huf_table_log = l;
-        ws.huf_valid = true;
-    } else if let Some(d) = dict
-        && let Some((t, l)) = d.huf_table()
-    {
-        ws.huf_table.clear();
-        ws.huf_table.extend_from_slice(t);
-        ws.huf_table_log = l;
-        ws.huf_valid = true;
-        ws.huffman_table_replaced();
-    }
+    initial_huffman_state(ws, dict);
 
     let mut hasher = if header.content_checksum {
         Some(Xxh64State::new(0))
@@ -840,25 +817,44 @@ fn decompress_frame_with_header<O: FrameOutput>(
     Ok(offset)
 }
 
+/// Sets up the Huffman table for a frame: the dictionary's, or none, so
+/// treeless literals fail until a block sets one.
+#[inline]
+pub(crate) fn initial_huffman_state(
+    ws: &mut BlockDecodeWorkspace,
+    dict: Option<&zrip_core::dict::Dictionary>,
+) {
+    ws.reset_huffman_state();
+    if let Some((ref t, l)) = ws.cached_dict_huf {
+        // Frames that only reuse the dictionary's table leave it in place.
+        if !ws.huf_is_dict {
+            ws.huf_table.clear();
+            ws.huf_table.extend_from_slice(t);
+            ws.huffman_table_replaced();
+            ws.huf_is_dict = true;
+        }
+        ws.huf_table_log = l;
+        ws.huf_valid = true;
+    } else if let Some(d) = dict
+        && let Some((t, l)) = d.huf_table()
+    {
+        ws.huf_table.clear();
+        ws.huf_table.extend_from_slice(t);
+        ws.huf_table_log = l;
+        ws.huf_valid = true;
+        ws.huffman_table_replaced();
+    }
+}
+
 /// Sets up `tables` for a frame's first compressed block. Returns the
 /// frame's initial repeat offsets: the dictionary's, or RFC 8878's.
-fn initial_sequence_state(
+pub(crate) fn initial_sequence_state(
     tables: &mut SequenceDecodeTables,
     ws: &mut BlockDecodeWorkspace,
     dict: Option<&zrip_core::dict::Dictionary>,
 ) -> [u32; 3] {
     if let Some(ref cached) = ws.cached_dict_tables {
-        // Frames that only repeat the dictionary's tables leave them in
-        // place. A frame without a dictionary may have cleared their flags.
-        if ws.seq_is_dict {
-            tables.ll_set = cached.ll_set;
-            tables.of_set = cached.of_set;
-            tables.ml_set = cached.ml_set;
-        } else {
-            tables.clone_from(cached);
-            ws.seq_tables_replaced();
-            ws.seq_is_dict = true;
-        }
+        tables.start_dict_frame(cached);
         ws.cached_dict_rep
     } else if let Some(d) = dict {
         tables.reset_default();
@@ -913,7 +909,7 @@ fn decode_compressed_block<O: FrameOutput>(
 
     let table_data = &remaining[seq_count_size..];
     let tables_consumed = parse_sequence_tables_ws(table_data, seq_tables, ws)?;
-    let seq_tables = seq_tables.for_block();
+    let seq_tables = seq_tables.for_block(ws.cached_dict_tables.as_deref());
 
     let seq_data = &table_data[tables_consumed..];
 
