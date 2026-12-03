@@ -30,6 +30,12 @@ const ATTACH_THRESHOLD: usize = 8192;
 /// tables are sized for other inputs.
 const DFAST_ATTACH_LIMIT: usize = 16 * 1024;
 
+/// Largest input that matches against the dictionary's content, which needs
+/// a copy of the input after the dictionary. Larger frames keep the
+/// dictionary's ID, tables and repeat offsets but match only within the
+/// input: the dictionary is in reach only for the first window anyway.
+pub(crate) const PREFIX_MATCH_LIMIT: usize = 1 << 20;
+
 /// Dictionary tables for attached inputs at one minimum match, sized to the
 /// dictionary content: the Fast table, or the DFast short and long tables.
 /// Empty until built.
@@ -394,7 +400,7 @@ impl CompressContext {
     }
 
     /// Writes one frame for `input` to `output`.
-    fn compress_to<S: OutputSink>(
+    pub(crate) fn compress_to<S: OutputSink>(
         &mut self,
         input: &[u8],
         output: &mut S,
@@ -479,7 +485,7 @@ impl CompressContext {
             && (input.len() <= ATTACH_THRESHOLD || other_tier)
             && prep.has_attached(params.min_match);
 
-        if !use_attached && !snapshot_matches {
+        if input.len() > PREFIX_MATCH_LIMIT || (!use_attached && !snapshot_matches) {
             return self.compress_with_dict_fallback(input, dict_id, prefix_len, output);
         }
 
@@ -509,7 +515,8 @@ impl CompressContext {
             !(use_attached && params.force_raw_literals),
         );
 
-        output.reserve(input.len() + 32);
+        // Up to 1 MiB up front. Larger frames grow the output as they write.
+        output.reserve(input.len().min(crate::OUTPUT_RESERVE_LIMIT) + 32);
         write_frame_header_with_checksum(
             output,
             input.len(),
@@ -789,7 +796,8 @@ pub(crate) fn compress_core<S: OutputSink>(
         workspace.start_frame(None, false);
     }
 
-    output.reserve(input.len() + 32);
+    // Up to 1 MiB up front. Larger frames grow the output as they write.
+    output.reserve(input.len().min(crate::OUTPUT_RESERVE_LIMIT) + 32);
     write_frame_header_with_checksum(
         output,
         input.len(),
@@ -806,7 +814,7 @@ pub(crate) fn compress_core<S: OutputSink>(
     if input.is_empty() {
         block_encoder::encode_raw_block(&[], true, output)?;
     } else {
-        let has_prefix = !prefix.is_empty();
+        let has_prefix = !prefix.is_empty() && input.len() <= PREFIX_MATCH_LIMIT;
         let mut rep_offsets = init_rep_offsets;
         let mut offset = 0;
         let mut positions = PositionBase::new(params.window_log);
@@ -1091,6 +1099,38 @@ mod tests {
         let fixture = include_bytes!("../../../tests/fixtures/corpus_dict_roundtrip.bin");
         let len = u32::from_le_bytes([fixture[0], fixture[1], fixture[2], fixture[3]]) as usize;
         Dictionary::from_bytes(&fixture[4..4 + len]).unwrap()
+    }
+
+    /// A large frame reserves at most 1 MiB of output up front, and a context
+    /// keeps buffers about the size of what it wrote, not of its input. With
+    /// a dictionary, a large input is not copied next to it.
+    #[test]
+    fn large_frames_leave_small_buffers() {
+        let input = b"the quick brown fox jumps over the lazy dog. ".repeat(8 << 20 >> 5);
+        for level in [1, 3] {
+            let mut ctx = CompressContext::new(level).unwrap();
+            let frame = ctx.compress(&input).unwrap().len();
+            assert!(frame < zrip_core::LARGE_OUTPUT_THRESHOLD);
+            assert!(
+                ctx.output.capacity() <= crate::OUTPUT_RESERVE_LIMIT + 32,
+                "L{level}: kept {} B",
+                ctx.output.capacity()
+            );
+
+            let mut ctx = CompressContext::with_dict(level, dict()).unwrap();
+            ctx.compress(&input).unwrap();
+            let prep = ctx.prepared.as_ref().unwrap();
+            let copies = ctx.combined.capacity() + prep.combined.capacity();
+            assert!(
+                copies < 1 << 20,
+                "L{level}: dictionary copies hold {copies} B"
+            );
+            assert!(
+                ctx.output.capacity() <= crate::OUTPUT_RESERVE_LIMIT + 32,
+                "L{level}: kept {} B",
+                ctx.output.capacity()
+            );
+        }
     }
 
     /// Blocks reuse a dictionary's sequence tables only when they hold every

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A frame reserves at most 1 MiB of output before it writes, not its input
+  size, and grows the output as it goes. A `CompressContext` that
+  compressed a large input to a small frame kept an output buffer the size
+  of that input until it was dropped.
+- With a dictionary, an input above 1 MiB is no longer copied after the
+  dictionary. Its frame still names the dictionary and starts from its
+  tables and repeat offsets, but matches only within the input. A
+  `CompressContext` kept that copy until it was dropped.
+
 ## [0.10.10] - 2026-12-02
 
 - Inputs of 0 and 1 bytes size their match tables to the input. Blocks

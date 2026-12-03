@@ -148,6 +148,10 @@ level uses. `CompressContext::set_level()` prepares it again.
   table.
 - **Copy** (larger, in the snapshot's tier): copy the prefilled table and
   search normally. Outside the tier, prefill per call. DFast always does this.
+- **Name only** (above 1 MiB): matching the content needs the input copied
+  after it, and the content is in reach only for the first window. The
+  frame names the dictionary and starts from its tables and rep offsets,
+  but matches only within the input.
 
 `zrip-core` trains dictionaries with FastCOVER and writes the standard zstd
 dictionary format. Greedy matching of the samples against the content gives

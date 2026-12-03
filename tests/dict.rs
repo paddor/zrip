@@ -662,6 +662,36 @@ fn dict_frames_never_lose_to_plain_frames_on_similar_records() {
     }
 }
 
+/// Past 1 MiB a frame names the dictionary and starts from its repeat
+/// offsets and tables, but matches only within the input.
+#[cfg(feature = "dict_builder")]
+#[test]
+fn large_dict_frames_name_the_dictionary_and_roundtrip() {
+    let samples: Vec<Vec<u8>> = (0..64).map(|i| events(7 + i, 512)).collect();
+    let sample_refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+    let dict = zrip::dict::train_dict_fastcover(
+        &sample_refs,
+        2048,
+        zrip::dict::fastcover::FastCoverParams::default(),
+    );
+
+    for level in [-7, -1, 1, 3, 4] {
+        let mut ctx = zrip::CompressContext::with_dict(level, dict.clone()).unwrap();
+        for len in [(1 << 20) - 1, (1 << 20) + 1, 3 << 20] {
+            let input = events(len as u32, len);
+            let frames = [
+                ctx.compress(&input).unwrap().into_owned(),
+                zrip::compress_with_dict(&input, level, &dict).unwrap(),
+            ];
+            for frame in frames {
+                let header = zrip::frame::header::parse_frame_header(&frame).unwrap();
+                assert_eq!(header.dict_id, Some(dict.id()), "L{level} {len} B");
+                assert_eq!(zrip::decompress_with_dict(&frame, &dict).unwrap(), input);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "dict_builder")]
 #[test]
 fn set_level_prepares_the_dictionary_again() {
