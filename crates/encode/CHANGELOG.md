@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.11] - 2026-12-03
+
 ### Fixed
 
 - A frame reserves at most 1 MiB of output before it writes, not its input
