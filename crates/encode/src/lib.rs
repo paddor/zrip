@@ -230,6 +230,11 @@ fn window_descriptor_for_log(window_log: u32) -> u8 {
 /// take as many bytes as the raw block, so a search cannot shrink them.
 pub(crate) const MIN_SEARCH_BLOCK: usize = 7;
 
+/// Most output a frame reserves before it writes. A larger frame grows its
+/// output as it writes, so a large input that compresses well reserves and
+/// keeps little.
+pub(crate) const OUTPUT_RESERVE_LIMIT: usize = 1 << 20;
+
 /// Whether to store `data`, a block of an `input_len`-byte input, raw without
 /// a match search.
 ///
@@ -359,7 +364,8 @@ fn compress_inner(
     params: &strategy::LevelParams,
     checksum: bool,
 ) -> Result<Vec<u8>, CompressError> {
-    let mut output = Vec::with_capacity(input.len() + 32);
+    // Up to 1 MiB up front. Larger frames grow the output as they write.
+    let mut output = Vec::with_capacity(input.len().min(crate::OUTPUT_RESERVE_LIMIT) + 32);
     compress_frame(input, params, checksum, &mut output)?;
     Ok(output)
 }
@@ -563,7 +569,7 @@ pub fn compress_with_dict(
     level: i32,
     dict: &zrip_core::dict::Dictionary,
 ) -> Result<Vec<u8>, CompressError> {
-    let mut output = Vec::with_capacity(input.len() + 32);
+    let mut output = Vec::with_capacity(input.len().min(crate::OUTPUT_RESERVE_LIMIT) + 32);
     compress_with_dict_to(input, level, dict, &mut output)?;
     Ok(output)
 }
@@ -575,10 +581,17 @@ pub(crate) fn compress_with_dict_to(
     dict: &zrip_core::dict::Dictionary,
     output: &mut Vec<u8>,
 ) -> Result<(), CompressError> {
+    // A large input matches only within itself, which a context does
+    // without copying it next to the dictionary.
+    if input.len() > context::PREFIX_MATCH_LIMIT {
+        return context::CompressContext::with_dict(level, dict.clone())?
+            .compress_to(input, output);
+    }
+
     let params = strategy::level_params_with_prefix(level, dict.content().len(), input.len())
         .ok_or(CompressError::InvalidLevel(level))?;
 
-    output.reserve(input.len() + 32);
+    output.reserve(input.len().min(crate::OUTPUT_RESERVE_LIMIT) + 32);
     write_frame_header(output, input.len(), Some(dict.id()), params.window_log)?;
 
     if input.is_empty() {
