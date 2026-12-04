@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The npm package names its two WASM files in literal URLs and reads them
+  in Node through `process.getBuiltinModule`. Vite builds now emit only the
+  two `.wasm` files, without stray copies of `zrip_wasm.js` and
+  `zrip_wasm.d.ts`, and no longer warn that `node:fs/promises` was
+  externalized for the browser. The README shows the
+  `optimizeDeps.exclude` setting that Vite's dev server needs.
+
 ## [0.8.34] - 2026-12-03
 
 ### Fixed

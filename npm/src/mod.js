@@ -103,10 +103,14 @@ const SIMD_TEST = new Uint8Array([
 
 let initialized = false;
 
+const NODE_FS = "node:fs/promises";
+
 async function loadWasmBytes(url) {
   if (url.protocol === "file:" && globalThis.process?.versions?.node) {
-    const { readFile } = await import("node:fs/promises");
-    return readFile(url);
+    // getBuiltinModule keeps bundlers from seeing a Node import.
+    const fs = globalThis.process.getBuiltinModule?.("node:fs/promises") ??
+      await import(/* webpackIgnore: true */ /* @vite-ignore */ NODE_FS);
+    return fs.readFile(url);
   }
 
   const response = await fetch(url);
@@ -120,8 +124,10 @@ export async function init() {
   if (initialized) return;
 
   const simd = WebAssembly.validate(SIMD_TEST);
-  const wasmFile = simd ? "zrip_simd.wasm" : "zrip_wasm_bg.wasm";
-  const wasmUrl = new URL(`./pkg/${wasmFile}`, import.meta.url);
+  // Literal URLs let bundlers find and emit exactly these two files.
+  const wasmUrl = simd
+    ? new URL("./pkg/zrip_simd.wasm", import.meta.url)
+    : new URL("./pkg/zrip_wasm_bg.wasm", import.meta.url);
   const bytes = await loadWasmBytes(wasmUrl);
   initSync({ module: new WebAssembly.Module(bytes) });
   initialized = true;
