@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.35] - 2026-12-04
+
 ### Fixed
 
 - The npm package names its two WASM files in literal URLs and reads them
