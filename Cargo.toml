@@ -4,7 +4,7 @@ exclude = ["fuzz", "bench", "jsr", "npm"]
 
 [package]
 name = "zrip"
-version = "0.8.34"
+version = "0.8.35"
 edition = "2024"
 rust-version = "1.89"
 description = "Fast, memory-safe Rust implementation of Zstandard compression (levels -7..4)"
