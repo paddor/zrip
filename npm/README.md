@@ -22,7 +22,7 @@ const bounded = decompress(compressed, { maxDecompressedSize: data.length });
 ## Decode only
 
 `@paddor/zrip/decode` decodes without the encoder. It loads one scalar WASM file
-of 136 KB (42 KB gzipped) instead of 426-443 KB, at the same decode speed. SIMD
+of 136 KB (43 KB gzipped) instead of 427-444 KB, at the same decode speed. SIMD
 decodes only 2-3% faster, so this entry has no SIMD build.
 
 ```js

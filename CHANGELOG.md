@@ -5,10 +5,10 @@
 ### Added
 
 - The npm package has a decode-only entry, `@paddor/zrip/decode`. It loads
-  one scalar WASM file of 136 KB (42 KB gzipped), built without the
-  encoder, instead of 426-443 KB, and decodes at the same speed. It has no
+  one scalar WASM file of 136 KB (43 KB gzipped), built without the
+  encoder, instead of 427-444 KB, and decodes at the same speed. It has no
   SIMD build: on ROOT zstd pages in Node 24, SIMD decodes only 2-3%
-  faster. The package grows by 157 KB unpacked. The `zrip-wasm` crate
+  faster. The package grows by 159 KB unpacked. The `zrip-wasm` crate
   gains a default `encode` feature. Bump the npm package to `0.5.34`.
 
 ## [0.8.35] - 2026-12-04
