@@ -24,7 +24,8 @@ produced at any zstd compression level. The encoder supports levels -7 through
   transfer: output, CPU, or input. See [Adaptive level](#adaptive-level).
 - **`no_std` + `alloc`.** The `frame` feature needs `std`.
 - **WebAssembly.** [`@paddor/zrip`](https://jsr.io/@paddor/zrip) on JSR and
-  npm, with WASM SIMD detection.
+  npm, with WASM SIMD detection. On npm, `@paddor/zrip/decode` decodes
+  only, from a 136 KB WASM file.
 
 ## Performance
 

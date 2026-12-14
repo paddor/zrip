@@ -17,7 +17,9 @@ cargo test --no-default-features --features alloc     # no_std tests
 ## JSR / WebAssembly
 
 `jsr/build.sh` generates bundler bindings with native WASM imports. The npm
-build requests web bindings separately and writes them into `npm/src/pkg`.
+build requests web bindings separately and writes them into `npm/src/pkg`,
+with a decode-only scalar build (`--no-default-features`) in
+`npm/src/pkg/decode`.
 
 ```bash
 cd jsr

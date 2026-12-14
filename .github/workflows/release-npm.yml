@@ -93,6 +93,13 @@ jobs:
           if (Buffer.compare(Buffer.from(output), Buffer.from(data)) !== 0) {
             throw new Error("round-trip mismatch");
           }
+
+          const decode = await import("@paddor/zrip/decode");
+          await decode.init();
+          const decoded = decode.decompress(compressed);
+          if (Buffer.compare(Buffer.from(decoded), Buffer.from(data)) !== 0) {
+            throw new Error("decode entry mismatch");
+          }
           NODE
 
   publish:
