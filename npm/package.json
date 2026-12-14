@@ -1,6 +1,6 @@
 {
   "name": "@paddor/zrip",
-  "version": "0.5.33",
+  "version": "0.5.34",
   "description": "Pure Rust zstd codec compiled to WebAssembly. Decodes all zstd levels, encodes -7..4, with SIMD auto-detection.",
   "license": "MIT",
   "type": "module",
@@ -26,6 +26,11 @@
       "types": "./src/mod.d.ts",
       "import": "./src/mod.js",
       "default": "./src/mod.js"
+    },
+    "./decode": {
+      "types": "./src/decode.d.ts",
+      "import": "./src/decode.js",
+      "default": "./src/decode.js"
     }
   },
   "types": "./src/mod.d.ts",

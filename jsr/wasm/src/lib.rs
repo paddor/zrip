@@ -8,6 +8,7 @@ fn output_limit(max_output_size: Option<usize>) -> usize {
 // === One-shot functions ===
 
 /// Compresses `input` into one zstd frame at `level` (-7 to 4; 0 means 1).
+#[cfg(feature = "encode")]
 #[wasm_bindgen]
 pub fn compress(input: &[u8], level: i32) -> Result<Vec<u8>, JsError> {
     zrip::compress(input, level).map_err(|e| JsError::new(&e.to_string()))
@@ -22,6 +23,7 @@ pub fn decompress(input: &[u8], max_output_size: Option<usize>) -> Result<Vec<u8
 }
 
 /// Largest frame `compress` can produce for `input_len` bytes.
+#[cfg(feature = "encode")]
 #[wasm_bindgen(js_name = "compressBound")]
 pub fn compress_bound(input_len: usize) -> usize {
     zrip::compress_bound(input_len)
@@ -55,14 +57,14 @@ impl ZstdDictionary {
 // === One-shot with dict ===
 
 /// `compress` with `dict`. Decoders need the same dictionary.
+#[cfg(feature = "encode")]
 #[wasm_bindgen(js_name = "compressWithDict")]
 pub fn compress_with_dict(
     input: &[u8],
     level: i32,
     dict: &ZstdDictionary,
 ) -> Result<Vec<u8>, JsError> {
-    zrip::compress_with_dict(input, level, &dict.inner)
-        .map_err(|e| JsError::new(&e.to_string()))
+    zrip::compress_with_dict(input, level, &dict.inner).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// `decompress` for frames compressed with `dict`.
@@ -79,11 +81,13 @@ pub fn decompress_with_dict(
 // === Stateful Compressor ===
 
 /// Compression context that reuses its tables and buffers across calls.
+#[cfg(feature = "encode")]
 #[wasm_bindgen]
 pub struct Compressor {
     ctx: zrip::CompressContext,
 }
 
+#[cfg(feature = "encode")]
 #[wasm_bindgen]
 impl Compressor {
     /// Creates a context for `level` (-7 to 4; 0 means 1).

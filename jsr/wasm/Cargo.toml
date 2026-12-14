@@ -10,6 +10,11 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Off for the npm decode-only build.
+default = ["encode"]
+encode = []
+
 [dependencies]
 zrip = { path = "../..", default-features = false, features = ["std"] }
 wasm-bindgen = "0.2"
