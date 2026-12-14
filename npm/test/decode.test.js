@@ -127,3 +127,12 @@ test("package layout serves the decode WASM next to the resolved entry", () => {
   assert.ok(existsSync(wasm));
   assert.ok(WebAssembly.validate(readFileSync(wasm)));
 });
+
+test("typesVersions maps the decode types for TypeScript without exports", () => {
+  const pkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  const types = pkg.exports["./decode"].types;
+  assert.deepEqual(pkg.typesVersions, { "*": { decode: [types] } });
+  assert.ok(existsSync(new URL(types, new URL("../", import.meta.url))));
+});

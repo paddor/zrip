@@ -11,6 +11,12 @@
   faster. The package grows by 159 KB unpacked. The `zrip-wasm` crate
   gains a default `encode` feature. Bump the npm package to `0.5.34`.
 
+### Fixed
+
+- TypeScript finds the types of `@paddor/zrip/decode` when it ignores
+  `exports`, as with `resolvePackageJsonExports: false`. The npm package
+  maps the subpath in `typesVersions`. Bump the npm package to `0.5.35`.
+
 ## [0.8.35] - 2026-12-04
 
 ### Fixed
