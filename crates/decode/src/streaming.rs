@@ -66,12 +66,14 @@ pub struct FrameDecoder<R: Read> {
 }
 
 impl<R: Read> FrameDecoder<R> {
-    /// Creates a decoder with [`DEFAULT_DECOMPRESS_LIMIT`](zrip_core::DEFAULT_DECOMPRESS_LIMIT).
+    /// Creates a decoder with no output limit,
+    /// [`DEFAULT_DECOMPRESS_LIMIT`](zrip_core::DEFAULT_DECOMPRESS_LIMIT).
     pub fn new(reader: R) -> Self {
         Self::with_limit(reader, zrip_core::DEFAULT_DECOMPRESS_LIMIT)
     }
 
-    /// Creates a decoder with an explicit output size limit.
+    /// Creates a decoder with an explicit output size limit. `usize::MAX`
+    /// means no limit, so on 32-bit targets a stream may decode past 4 GiB.
     pub fn with_limit(reader: R, max_output: usize) -> Self {
         Self::from_state(reader, FrameState::new(None, max_output))
     }

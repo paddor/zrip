@@ -191,13 +191,15 @@ fn fill_stage(stage: &mut Vec<u8>, input: &[u8], consumed: &mut usize, size: usi
 }
 
 impl PushDecoder {
-    /// Creates a decoder with [`DEFAULT_DECOMPRESS_LIMIT`](zrip_core::DEFAULT_DECOMPRESS_LIMIT).
+    /// Creates a decoder with no output limit,
+    /// [`DEFAULT_DECOMPRESS_LIMIT`](zrip_core::DEFAULT_DECOMPRESS_LIMIT).
     pub fn new() -> Self {
         Self::with_limit(zrip_core::DEFAULT_DECOMPRESS_LIMIT)
     }
 
     /// Creates a decoder that fails with [`DecompressError::OutputTooSmall`]
-    /// once the stream decodes to more than `max_output` bytes.
+    /// once the stream decodes to more than `max_output` bytes. `usize::MAX`
+    /// means no limit, so on 32-bit targets a stream may decode past 4 GiB.
     pub fn with_limit(max_output: usize) -> Self {
         Self::from_state(FrameState::new(None, max_output))
     }
