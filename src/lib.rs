@@ -91,6 +91,13 @@
 //!   dependency; only `default-features = false` without `simd` builds a
 //!   tree with no `unsafe`. Scalar decoding is slower in portable builds.
 //! - **`nightly`**: `#[optimize]` attributes for hot paths.
+//!
+//! # Decoding only
+//!
+//! The `zrip-decode` crate is zrip's decoder without `zrip-encode`. Its
+//! decode API is zrip's, at the same paths: `zrip::` becomes
+//! `zrip_decode::`. Only its `decompress_with_dict` and
+//! `decompress_with_dict_and_limit` take an `Option<&Dictionary>`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

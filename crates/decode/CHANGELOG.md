@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- The crate names zrip's decode items at zrip's paths, for crates that
+  decode only: `DecompressError`, `Dictionary`, `DecompressContext`,
+  `FrameDecoder`, `DEFAULT_DECOMPRESS_LIMIT`, `SAFE_DECOMPRESS_LIMIT` and
+  the `error`, `frame` and `dict` modules. They are zrip-core's and zrip's
+  own types.
+
 ## [0.8.25] - 2026-12-02
 
 - Blocks read a dictionary's sequence tables in place instead of copying

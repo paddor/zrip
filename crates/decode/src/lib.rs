@@ -1,6 +1,23 @@
-//! zstd (RFC 8878) decoder for zrip: one-shot, reusable-context, streaming
-//! (`std::io::Read`) and push (sans-io) decoding. Internal crate; use it
-//! through the `zrip` facade.
+//! The zstd (RFC 8878) decoder of [zrip](https://crates.io/crates/zrip),
+//! without its encoder: one-shot, reusable-context, streaming
+//! (`std::io::Read`) and push (sans-io) decoding.
+//!
+//! Depend on this crate instead of `zrip` to decode only: it does not build
+//! `zrip-encode`. Its decode API is zrip's, so `zrip::` paths become
+//! `zrip_decode::`. Only [`decompress_with_dict`] and
+//! [`decompress_with_dict_and_limit`] differ: they take an
+//! `Option<&Dictionary>`.
+//!
+//! ```
+//! # let frame = zrip::compress(b"hello zstd", 1).unwrap();
+//! let data = zrip_decode::decompress_with_limit(&frame, zrip_decode::SAFE_DECOMPRESS_LIMIT)?;
+//! assert_eq!(data, b"hello zstd");
+//! assert_eq!(
+//!     zrip_decode::decompress_with_limit(&frame, 4),
+//!     Err(zrip_decode::DecompressError::OutputTooSmall),
+//! );
+//! # Ok::<(), zrip_decode::DecompressError>(())
+//! ```
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "nightly", feature(optimize_attribute))]
 #![forbid(unsafe_code)]
@@ -63,6 +80,20 @@ pub(crate) mod sequences;
 #[cfg(feature = "std")]
 pub mod streaming;
 
+pub use zrip_core::DecompressError;
+#[cfg(feature = "alloc")]
+pub use zrip_core::dict;
+#[cfg(feature = "alloc")]
+pub use zrip_core::dict::Dictionary;
+pub use zrip_core::error;
+pub use zrip_core::frame;
+pub use zrip_core::{DEFAULT_DECOMPRESS_LIMIT, SAFE_DECOMPRESS_LIMIT};
+
+#[cfg(feature = "alloc")]
+pub use context::DecompressContext;
+#[cfg(feature = "std")]
+pub use streaming::FrameDecoder;
+
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
@@ -76,7 +107,6 @@ use crate::fast_vec::{Literals, WILDCOPY_OVERLENGTH};
 use crate::literals::decode_literals_ws;
 use crate::sequences::{SequenceDecodeTables, parse_sequence_count, parse_sequence_tables_ws};
 use zrip_core::block::{BlockType, parse_block_header};
-use zrip_core::error::DecompressError;
 use zrip_core::frame::MAX_WINDOW_SIZE;
 #[cfg(feature = "alloc")]
 use zrip_core::frame::header::parse_frame_header_after_magic;
@@ -461,8 +491,7 @@ pub(crate) fn decompress_to_slice_with_workspace(
 
 /// Decompresses every frame in `input`, skipping skippable frames.
 ///
-/// The output size is unbounded
-/// ([`DEFAULT_DECOMPRESS_LIMIT`](zrip_core::DEFAULT_DECOMPRESS_LIMIT)). Use
+/// The output size is unbounded ([`DEFAULT_DECOMPRESS_LIMIT`]). Use
 /// [`decompress_with_limit`] for untrusted input.
 pub fn decompress(input: &[u8]) -> Result<Vec<u8>, DecompressError> {
     decompress_with_dict_and_limit(input, None, zrip_core::DEFAULT_DECOMPRESS_LIMIT)
@@ -471,8 +500,8 @@ pub fn decompress(input: &[u8]) -> Result<Vec<u8>, DecompressError> {
 /// Decompress with an explicit output size limit.
 ///
 /// Returns [`DecompressError::OutputTooSmall`] if the decompressed output would
-/// exceed `max_output_size` bytes. Use [`SAFE_DECOMPRESS_LIMIT`](zrip_core::SAFE_DECOMPRESS_LIMIT)
-/// when processing untrusted input to prevent memory exhaustion attacks.
+/// exceed `max_output_size` bytes. Use [`SAFE_DECOMPRESS_LIMIT`] when
+/// processing untrusted input to prevent memory exhaustion attacks.
 pub fn decompress_with_limit(
     input: &[u8],
     max_output_size: usize,
@@ -519,7 +548,7 @@ pub struct DecodedFrame {
 ///
 /// [`decompress`] decodes every frame instead, and fails on bytes after the
 /// last one. To split a buffer without decoding,
-/// [`find_frame_compressed_size`](zrip_core::frame::find_frame_compressed_size)
+/// [`find_frame_compressed_size`](frame::find_frame_compressed_size)
 /// gives the size of its first frame.
 ///
 /// Fails with [`DecompressError::InputExhausted`] if `input` holds no zstd

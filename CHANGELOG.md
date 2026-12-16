@@ -10,6 +10,12 @@
   SIMD build: on ROOT zstd pages in Node 24, SIMD decodes only 2-3%
   faster. The package grows by 159 KB unpacked. The `zrip-wasm` crate
   gains a default `encode` feature. Bump the npm package to `0.5.34`.
+- `zrip-decode` can stand in for `zrip` in crates that only decompress. It
+  names zrip's decode API at zrip's paths, such as
+  `zrip_decode::decompress_with_limit`, `zrip_decode::DecompressError` and
+  `zrip_decode::push::PushDecoder`, and does not build `zrip-encode`. A
+  clean release build of a crate that decodes takes 21 s of CPU time
+  instead of 35 s.
 
 ### Fixed
 

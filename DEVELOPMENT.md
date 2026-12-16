@@ -47,6 +47,10 @@ Do not add a crates.io token secret.
 1. **Review the release-plz PR.** Verify semver bumps and dependency versions
    for every affected crate. zrip pins its sub-crates with `=` (see
    `tests/sub_crate_pins.rs`); release-plz moves the pins to the new versions.
+   Crates that only decode depend on `zrip-decode` alone, and it re-exports
+   zrip-core's `DecompressError`, `Dictionary`, `error`, `frame` and `dict`:
+   a zrip-core release that breaks those needs a new zrip-decode minor
+   version.
 
 2. **Curate changelogs.** Insert a new `## [x.y.z]` section immediately below
    `## [Unreleased]` for each bumped crate and place its release notes there.
