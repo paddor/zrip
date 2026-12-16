@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.36] - 2026-12-16
+
 ### Added
 
 - The npm package has a decode-only entry, `@paddor/zrip/decode`. It loads

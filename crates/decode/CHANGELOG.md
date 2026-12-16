@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.26] - 2026-12-16
+
 - The crate names zrip's decode items at zrip's paths, for crates that
   decode only: `DecompressError`, `Dictionary`, `DecompressContext`,
   `FrameDecoder`, `DEFAULT_DECOMPRESS_LIMIT`, `SAFE_DECOMPRESS_LIMIT` and
