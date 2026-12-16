@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.37] - 2026-12-16
+
 ### Fixed
 
 - `PushDecoder` and `FrameDecoder` decode streams of more than 4 GiB on
