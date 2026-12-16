@@ -271,6 +271,12 @@ carried, and now and then tries level -4.
 | `paranoid`     | no      | Scalar paths even with `simd`: no `fearless_simd` code runs, but the dependency stays (see [SAFETY.md](SAFETY.md)) |
 | `nightly`      | no      | `#[optimize]` attributes on hot functions      |
 
+To decode only, depend on [`zrip-decode`](https://crates.io/crates/zrip-decode)
+instead. It is zrip's decoder without `zrip-encode`, with the same decode API
+at the same paths: `zrip::` becomes `zrip_decode::`. Only
+`decompress_with_dict` and `decompress_with_dict_and_limit` take an
+`Option<&Dictionary>`.
+
 ## Safety
 
 [SAFETY.md](SAFETY.md) describes how zrip stays fast without `unsafe` and
