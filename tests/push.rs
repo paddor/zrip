@@ -562,6 +562,75 @@ fn decode_limit_counts_earlier_frames() {
     assert_eq!(out.len(), 1000);
 }
 
+/// One frame of `blocks` 128 KiB RLE blocks on a 128 KiB window. Block `i`
+/// repeats `i % 251`. With `fcs`, the header has an 8-byte content size.
+fn rle_frame(blocks: u32, fcs: bool) -> Vec<u8> {
+    const BLOCK: u32 = 128 << 10;
+    let mut frame = zrip::frame::ZSTD_MAGIC.to_le_bytes().to_vec();
+    // Descriptor, then window byte: exponent 17 - 10, mantissa 0.
+    frame.extend([if fcs { 0xC0 } else { 0 }, 7 << 3]);
+    if fcs {
+        frame.extend((u64::from(blocks) * u64::from(BLOCK)).to_le_bytes());
+    }
+    for i in 0..blocks {
+        let last = u32::from(i + 1 == blocks);
+        frame.extend(&(BLOCK << 3 | 1 << 1 | last).to_le_bytes()[..3]);
+        frame.push((i % 251) as u8);
+    }
+    frame
+}
+
+/// Reads output with `next` until it returns 0, and checks it holds the
+/// blocks of `rle_frame`. Returns the bytes read.
+fn check_rle_output(mut next: impl FnMut(&mut [u8]) -> usize) -> u64 {
+    const BLOCK: u64 = 128 << 10;
+    let mut buf = vec![0; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = next(&mut buf);
+        if n == 0 {
+            return total;
+        }
+        // One byte per block is enough to catch a block lost or repeated.
+        let first = total.div_ceil(BLOCK) * BLOCK;
+        for at in (first..total + n as u64).step_by(BLOCK as usize) {
+            let i = at / BLOCK;
+            assert_eq!(buf[(at - total) as usize], (i % 251) as u8, "block {i}");
+        }
+        total += n as u64;
+    }
+}
+
+/// The default limit means no limit, also on 32-bit targets, where a stream
+/// of more than 4 GiB used to fail with `OutputTooSmall`.
+#[test]
+fn streams_decode_past_4_gib() {
+    const BLOCKS: u32 = (4 << 10) * 8 + 1;
+    let size = u64::from(BLOCKS) * (128 << 10);
+    assert!(size > u64::from(u32::MAX));
+
+    let frame = rle_frame(BLOCKS, true);
+    let mut dec = PushDecoder::new();
+    let mut input = &frame[..];
+    let total = check_rle_output(|buf| {
+        loop {
+            let p = dec.decode(input, buf).unwrap();
+            input = &input[p.consumed..];
+            if p.produced > 0 || p.status != Status::NeedsOutput {
+                return p.produced;
+            }
+        }
+    });
+    assert_eq!(total, size);
+    assert_eq!(input, []);
+    dec.finish().unwrap();
+
+    let frame = rle_frame(BLOCKS, false);
+    let mut reader = zrip::FrameDecoder::new(&frame[..]);
+    let total = check_rle_output(|buf| std::io::Read::read(&mut reader, buf).unwrap());
+    assert_eq!(total, size);
+}
+
 #[test]
 fn uninit_buffers_match_initialized_ones() {
     use std::mem::MaybeUninit;

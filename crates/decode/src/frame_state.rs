@@ -93,8 +93,8 @@ pub(crate) struct FrameState {
     seq_tables: Box<SequenceDecodeTables>,
     rep_offsets: [u32; 3],
     hasher: Option<Xxh64State>,
-    /// Output limit for the whole stream, in bytes.
-    max_output: usize,
+    /// Output limit for the whole stream, in bytes. `u64::MAX` means none.
+    max_output: u64,
     /// Explicit window cap. `None` means `MAX_WINDOW_SIZE`.
     max_window: Option<u64>,
     /// Output of all frames so far, checked against `max_output`.
@@ -122,7 +122,8 @@ pub(crate) struct FrameState {
 
 impl FrameState {
     /// A boxed state for a stream of at most `max_output` output bytes,
-    /// with an optional dictionary for every frame.
+    /// with an optional dictionary for every frame. `usize::MAX` means no
+    /// limit: on 32-bit targets, a stream may decode past 4 GiB.
     pub(crate) fn new(dict: Option<Dictionary>, max_output: usize) -> Box<Self> {
         Box::new(Self {
             ws: BlockDecodeWorkspace::new(),
@@ -130,7 +131,11 @@ impl FrameState {
             // RFC 8878's initial repeat offsets.
             rep_offsets: [1, 4, 8],
             hasher: None,
-            max_output,
+            max_output: if max_output == usize::MAX {
+                u64::MAX
+            } else {
+                max_output as u64
+            },
             max_window: None,
             bytes_output: 0,
             frame_content_size: None,
@@ -237,7 +242,7 @@ impl FrameState {
         // instead of growing block by block: up to `HEADER_RESERVE`, and
         // no more than the stream may still output.
         if let Some(fcs) = self.frame_content_size {
-            let left = (self.max_output as u64).saturating_sub(self.bytes_output);
+            let left = self.max_output.saturating_sub(self.bytes_output);
             let fcs = usize::try_from(fcs.min(left)).unwrap_or(usize::MAX);
             let room = fcs
                 .min(HEADER_RESERVE)
@@ -326,7 +331,7 @@ impl FrameState {
             let doubled = 2 * self.history.capacity();
             let target = match self.frame_content_size {
                 Some(fcs) => {
-                    let left = (self.max_output as u64).saturating_sub(self.bytes_output);
+                    let left = self.max_output.saturating_sub(self.bytes_output);
                     let rest = fcs.saturating_sub(self.frame_bytes).min(left);
                     let rest = usize::try_from(rest).unwrap_or(usize::MAX);
                     let most = self.most_history().min(
@@ -502,7 +507,7 @@ impl FrameState {
         }
         self.bytes_output += block.len() as u64;
         self.frame_bytes += block.len() as u64;
-        if self.bytes_output > self.max_output as u64 {
+        if self.bytes_output > self.max_output {
             return Err(DecompressError::OutputTooSmall);
         }
         if let Some(fcs) = self.frame_content_size {

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `PushDecoder` and `FrameDecoder` decode streams of more than 4 GiB on
+  32-bit targets such as wasm32. Their default limit, `usize::MAX`, means
+  no limit there too; it failed them with `OutputTooSmall` at 4 GiB.
+
 ## [0.8.36] - 2026-12-16
 
 ### Added
