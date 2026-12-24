@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.8.28] - 2026-12-24
+
+- Frames decode faster with a dictionary, small ones most: on Zen 4, inputs
+  of 512 B to 8 KB take 11-17% less time on average. Matches in the
+  dictionary are copied in 32-byte chunks. A context that has decoded 4096
+  literals with the dictionary's Huffman table reads two literals per
+  lookup from then on, on x86 only if that table yields more than 1.3
+  symbols per lookup.
+- Depends on zrip-core 0.14.8.
+
 ## [0.8.27] - 2026-12-16
 
 - `PushDecoder` and `FrameDecoder` decode streams of more than 4 GiB on

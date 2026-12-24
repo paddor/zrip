@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.14.8] - 2026-12-24
+
+- `huffman::decode::decode_single_stream_pairs_vec` decodes a single Huffman
+  stream with the two-symbol table of `build_pair_table`, and
+  `pair_table_symbols` counts the symbols that table holds.
+
 ## [0.14.7] - 2026-12-02
 
 - `finalize_dictionary` writes FSE tables trained on the samples, with a
