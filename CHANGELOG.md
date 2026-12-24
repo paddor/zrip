@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.38] - 2026-12-24
+
 ### Changed
 
 - Frames decode faster with a dictionary, small ones most. On Zen 4, inputs

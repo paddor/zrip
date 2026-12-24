@@ -1,6 +1,6 @@
 [package]
 name = "zrip-decode"
-version = "0.8.27"
+version = "0.8.28"
 edition = "2024"
 rust-version = "1.89"
 description = "The zstd decoder of zrip, a pure Rust zstd codec, without its encoder"
@@ -23,7 +23,7 @@ nightly = ["zrip-core/nightly"]
 paranoid = ["zrip-core/paranoid"]
 
 [dependencies]
-zrip-core = { version = "0.14.7", path = "../core", default-features = false }
+zrip-core = { version = "0.14.8", path = "../core", default-features = false }
 fearless_simd = { version = "1.0.0", optional = true }
 
 [dev-dependencies]
