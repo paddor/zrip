@@ -29,6 +29,27 @@ pub(crate) struct SequenceOutputScope<'a> {
     pub(crate) history: &'a [u8],
 }
 
+/// Output of a frame after which few matches still reach into the
+/// dictionary.
+const NEAR_HISTORY_OUTPUT: usize = 64 * 1024;
+/// Most sequences of a block that counts as small.
+const NEAR_HISTORY_SEQUENCES: u32 = 2048;
+
+impl SequenceOutputScope<'_> {
+    /// Whether the loop of a block that starts at `start` in the output
+    /// copies matches from the dictionary inline. On x86, that costs all
+    /// other matches time (7% on 1 MB messages), so only a small block near
+    /// the frame's start does, which copies most matches from there. On
+    /// AArch64, with twice the registers, every block is faster with it.
+    #[inline(always)]
+    pub(crate) fn near_history(&self, start: usize, num_sequences: u32) -> bool {
+        !self.history.is_empty()
+            && (cfg!(target_arch = "aarch64")
+                || (num_sequences <= NEAR_HISTORY_SEQUENCES
+                    && start.saturating_sub(self.output_base) < NEAR_HISTORY_OUTPUT))
+    }
+}
+
 /// Most extra bits a sequence reads before its literal length without a
 /// second word, given the state bits that follow: C zstd's
 /// `64 - 7 - (LLFSELog + MLFSELog + OffFSELog)`.
@@ -121,9 +142,10 @@ impl Word {
 
 /// Decodes `num_sequences` sequences from `data`, executes them into
 /// `output`, then appends the block's last literals. Updates `offsets` on
-/// success. With `HAS_HISTORY`, matches may reach into `scope.history`.
+/// success. `NEAR_HISTORY` picks the loop for blocks whose matches often
+/// lie in `scope.history` ([`SequenceOutputScope::near_history`]).
 #[inline(always)]
-pub(crate) fn decode_execute_sequences<const HAS_HISTORY: bool>(
+pub(crate) fn decode_execute_sequences<const NEAR_HISTORY: bool>(
     data: &[u8],
     num_sequences: u32,
     tables: &SequenceDecodeTables,
@@ -150,14 +172,14 @@ pub(crate) fn decode_execute_sequences<const HAS_HISTORY: bool>(
     } else {
         data
     };
-    let history = if HAS_HISTORY { scope.history } else { &[] };
+    let history = scope.history;
     let mut vec = core::mem::take(output);
     let (base, op) = open_block(&mut vec, scope.max_block_output, scope.output_base);
     // No closure here: the loop must inline into the `fearless_simd` body.
     // Output below 4 GiB, the usual case, gets 32-bit positions (`NARROW`).
     let (result, op) = if u32::try_from(vec.len()).is_ok() {
         let mut out = SeqOut::<true>::new(&mut vec[base..], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -170,7 +192,7 @@ pub(crate) fn decode_execute_sequences<const HAS_HISTORY: bool>(
         (result, out.op())
     } else {
         let mut out = SeqOut::<false>::new(&mut vec[base..], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -198,7 +220,7 @@ pub(crate) fn decode_execute_sequences<const HAS_HISTORY: bool>(
 /// changes around them (see `decode_sequences_dispatch`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_execute_sequences_room<const HAS_HISTORY: bool>(
+pub(crate) fn decode_execute_sequences_room<const NEAR_HISTORY: bool>(
     data: &[u8],
     num_sequences: u32,
     tables: &SequenceDecodeTables,
@@ -226,13 +248,13 @@ pub(crate) fn decode_execute_sequences_room<const HAS_HISTORY: bool>(
     } else {
         data
     };
-    let history = if HAS_HISTORY { scope.history } else { &[] };
+    let history = scope.history;
     let mut vec = core::mem::take(output);
     let (base, op, end) = open_block_at(&mut vec, *len, scope.max_block_output, scope.output_base);
     // As in `decode_execute_sequences`.
     let (result, op) = if u32::try_from(end).is_ok() {
         let mut out = SeqOut::<true>::new(&mut vec[base..end], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -245,7 +267,7 @@ pub(crate) fn decode_execute_sequences_room<const HAS_HISTORY: bool>(
         (result, out.op())
     } else {
         let mut out = SeqOut::<false>::new(&mut vec[base..end], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -269,7 +291,7 @@ pub(crate) fn decode_execute_sequences_room<const HAS_HISTORY: bool>(
 /// zeroed, so a block with one sequence takes this loop too.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_execute_sequences_slice<const HAS_HISTORY: bool>(
+pub(crate) fn decode_execute_sequences_slice<const NEAR_HISTORY: bool>(
     data: &[u8],
     num_sequences: u32,
     tables: &SequenceDecodeTables,
@@ -297,7 +319,7 @@ pub(crate) fn decode_execute_sequences_slice<const HAS_HISTORY: bool>(
     } else {
         data
     };
-    let history = if HAS_HISTORY { scope.history } else { &[] };
+    let history = scope.history;
     let start = *len;
     let base = scope.output_base.min(start);
     let end = start
@@ -307,7 +329,7 @@ pub(crate) fn decode_execute_sequences_slice<const HAS_HISTORY: bool>(
     // As in `decode_execute_sequences`.
     let (result, op) = if u32::try_from(end).is_ok() {
         let mut out = SeqOut::<true, true>::new(&mut output[base..end], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -320,7 +342,7 @@ pub(crate) fn decode_execute_sequences_slice<const HAS_HISTORY: bool>(
         (result, out.op())
     } else {
         let mut out = SeqOut::<false, true>::new(&mut output[base..end], op);
-        let result = run_sequences(
+        let result = run_sequences::<NEAR_HISTORY, _, _>(
             bits,
             data,
             num_sequences,
@@ -426,7 +448,7 @@ impl SeqDecoder {
 #[cfg(not(target_arch = "aarch64"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn run_sequences<const NARROW: bool, const EXACT: bool>(
+fn run_sequences<const NEAR_HISTORY: bool, const NARROW: bool, const EXACT: bool>(
     bits: SeqBits,
     data: &[u8],
     num_sequences: u32,
@@ -453,12 +475,12 @@ fn run_sequences<const NARROW: bool, const EXACT: bool>(
     let mut left = num_sequences - 1;
     while left != 0 {
         let (ll, ml, offset) = dec.decode::<true>(&mut b, data, tables);
-        out.execute(literals, lp, ll, ml, offset, history)?;
+        out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
         lp += ll;
         left -= 1;
     }
     let (ll, ml, offset) = dec.decode::<false>(&mut b, data, tables);
-    out.execute(literals, lp, ll, ml, offset, history)?;
+    out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
     lp += ll;
 
     if !b.is_exhausted() {

@@ -111,8 +111,23 @@ use zrip_core::frame::MAX_WINDOW_SIZE;
 #[cfg(feature = "alloc")]
 use zrip_core::frame::header::parse_frame_header_after_magic;
 use zrip_core::frame::header::{FrameHeader, parse_frame_header};
-use zrip_core::huffman::HuffmanDecodeEntry;
+use zrip_core::huffman::decode::{build_pair_table, pair_table_symbols};
+use zrip_core::huffman::{HuffmanDecodeEntry, PAIR_TABLE_LOG};
 use zrip_core::xxhash::Xxh64State;
+
+/// Literals a dictionary's single-symbol table decodes before its two-symbol
+/// rows are built: about what the build costs.
+const DICT_PAIRS_MIN_LITERALS: usize = 4096;
+
+/// Whether a dictionary's two-symbol table that holds `symbols` in `rows` rows
+/// is worth using. On Zen 4, dictionaries of text yield 1.6-1.7 symbols per
+/// lookup, and small messages take up to 20% less time with it. Those of
+/// `samba` and `xml` yield 1.4-1.5 and save up to 9%. Those of `ooffice`,
+/// `mozilla` and `x-ray` yield 1.0-1.3 and lose a little. The Apple M5 decodes
+/// all of them faster.
+fn dict_pairs_pay(symbols: usize, rows: usize) -> bool {
+    cfg!(target_arch = "aarch64") || symbols * 10 > rows * 13
+}
 
 /// Block decoding scratch and table caches, kept across blocks and frames
 /// so repeated decodes neither reallocate nor rebuild unchanged tables.
@@ -176,6 +191,12 @@ pub(crate) struct BlockDecodeWorkspace {
     pub cached_dict_rep: [u32; 3],
     /// The context dictionary's Huffman table and table log.
     pub cached_dict_huf: Option<(Vec<HuffmanDecodeEntry>, u8)>,
+    /// Two-symbol rows for `cached_dict_huf`, empty until
+    /// [`Self::dict_pairs_ready`] builds them.
+    pub cached_dict_pairs: Vec<u32>,
+    /// Literals left to decode in single streams with the dictionary's table
+    /// before `cached_dict_pairs` is built.
+    pub dict_pairs_after: usize,
     /// `huf_table` still holds the cached dictionary's table, unchanged
     /// since a frame restored it, so the next frame needs no copy. Every
     /// write to it clears this.
@@ -212,6 +233,8 @@ impl BlockDecodeWorkspace {
             // RFC 8878's initial repeat offsets.
             cached_dict_rep: [1, 4, 8],
             cached_dict_huf: None,
+            cached_dict_pairs: Vec::new(),
+            dict_pairs_after: DICT_PAIRS_MIN_LITERALS,
             huf_is_dict: false,
         }
     }
@@ -250,6 +273,48 @@ impl BlockDecodeWorkspace {
         if let Some((t, l)) = dict.huf_table() {
             self.cached_dict_huf = Some((t.to_vec(), l));
         }
+        self.cached_dict_pairs.clear();
+        self.dict_pairs_after = DICT_PAIRS_MIN_LITERALS;
+    }
+
+    /// Whether `cached_dict_pairs` can decode the next `literals` literals.
+    /// Builds the rows once the dictionary's table has decoded enough
+    /// literals to pay for them, so a context used for a few messages never
+    /// builds them.
+    #[inline(always)]
+    pub(crate) fn dict_pairs_ready(&mut self, literals: usize) -> bool {
+        if !self.cached_dict_pairs.is_empty() {
+            return true;
+        }
+        match self.dict_pairs_after.checked_sub(literals) {
+            Some(left) => {
+                self.dict_pairs_after = left;
+                false
+            }
+            None => self.build_dict_pairs(),
+        }
+    }
+
+    /// Builds `cached_dict_pairs`. False if the dictionary's codes are too
+    /// long for them, or for them to pay; it is then not asked again.
+    #[cold]
+    #[inline(never)]
+    fn build_dict_pairs(&mut self) -> bool {
+        self.dict_pairs_after = usize::MAX;
+        let Some((ref table, log)) = self.cached_dict_huf else {
+            return false;
+        };
+        if log > PAIR_TABLE_LOG
+            || build_pair_table(table, log, &mut self.cached_dict_pairs).is_err()
+            || !dict_pairs_pay(
+                pair_table_symbols(&self.cached_dict_pairs),
+                self.cached_dict_pairs.len(),
+            )
+        {
+            self.cached_dict_pairs = Vec::new();
+            return false;
+        }
+        true
     }
 }
 
@@ -1029,38 +1094,8 @@ pub(crate) fn decode_sequences_dispatch(
         });
     }
 
-    #[cfg(all(feature = "std", feature = "simd", not(feature = "paranoid")))]
-    {
-        let level = fearless_simd::Level::new();
-        return fearless_simd::dispatch!(level, _simd => {
-            if scope.history.is_empty() {
-                decode_execute_sequences::<false>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    scope,
-                )
-            } else {
-                decode_execute_sequences::<true>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    scope,
-                )
-            }
-        });
-    }
-
-    // Scalar build: no `std`, no `simd`, or `paranoid`.
-    #[allow(unreachable_code)]
-    if scope.history.is_empty() {
-        decode_execute_sequences::<false>(
+    if !scope.near_history(output.len(), num_sequences) {
+        decode_sequences_loop::<false>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1070,7 +1105,7 @@ pub(crate) fn decode_sequences_dispatch(
             scope,
         )
     } else {
-        decode_execute_sequences::<true>(
+        decode_sequences_loop::<true>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1080,6 +1115,41 @@ pub(crate) fn decode_sequences_dispatch(
             scope,
         )
     }
+}
+
+/// The sequence loop of [`decode_sequences_dispatch`], one function for each
+/// `NEAR_HISTORY`: in a shared one, the two loops change each other's code.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(all(feature = "std", feature = "simd", not(feature = "paranoid"))),
+    inline(never)
+)]
+fn decode_sequences_loop<const NEAR_HISTORY: bool>(
+    seq_data: &[u8],
+    num_sequences: u32,
+    seq_tables: &SequenceDecodeTables,
+    rep_offsets: &mut [u32; 3],
+    literals: Literals<'_>,
+    output: &mut Vec<u8>,
+    scope: SequenceOutputScope<'_>,
+) -> Result<(), DecompressError> {
+    #[cfg(all(feature = "std", feature = "simd", not(feature = "paranoid")))]
+    {
+        let level = fearless_simd::Level::new();
+        return fearless_simd::dispatch!(level, _simd => decode_execute_sequences::<NEAR_HISTORY>(seq_data, num_sequences, seq_tables, rep_offsets, literals, output, scope));
+    }
+
+    // Scalar build: no `std`, no `simd`, or `paranoid`.
+    #[allow(unreachable_code)]
+    decode_execute_sequences::<NEAR_HISTORY>(
+        seq_data,
+        num_sequences,
+        seq_tables,
+        rep_offsets,
+        literals,
+        output,
+        scope,
+    )
 }
 
 /// [`decode_sequences_dispatch`] into a caller's buffer: the block starts at
@@ -1097,40 +1167,8 @@ pub(crate) fn decode_sequences_dispatch_slice(
     len: &mut usize,
     scope: SequenceOutputScope<'_>,
 ) -> Result<(), DecompressError> {
-    #[cfg(all(feature = "std", feature = "simd"))]
-    {
-        let level = fearless_simd::Level::new();
-        return fearless_simd::dispatch!(level, _simd => {
-            if scope.history.is_empty() {
-                decode_execute_sequences_slice::<false>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    len,
-                    scope,
-                )
-            } else {
-                decode_execute_sequences_slice::<true>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    len,
-                    scope,
-                )
-            }
-        });
-    }
-
-    // Scalar build: no `std` or no `simd`.
-    #[allow(unreachable_code)]
-    if scope.history.is_empty() {
-        decode_execute_sequences_slice::<false>(
+    if !scope.near_history(*len, num_sequences) {
+        decode_sequences_loop_slice::<false>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1141,7 +1179,7 @@ pub(crate) fn decode_sequences_dispatch_slice(
             scope,
         )
     } else {
-        decode_execute_sequences_slice::<true>(
+        decode_sequences_loop_slice::<true>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1152,6 +1190,40 @@ pub(crate) fn decode_sequences_dispatch_slice(
             scope,
         )
     }
+}
+
+/// The sequence loop of [`decode_sequences_dispatch_slice`], one function for each
+/// `NEAR_HISTORY`: in a shared one, the two loops change each other's code.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(feature = "std", feature = "simd")), inline(never))]
+fn decode_sequences_loop_slice<const NEAR_HISTORY: bool>(
+    seq_data: &[u8],
+    num_sequences: u32,
+    seq_tables: &SequenceDecodeTables,
+    rep_offsets: &mut [u32; 3],
+    literals: Literals<'_>,
+    output: &mut [u8],
+    len: &mut usize,
+    scope: SequenceOutputScope<'_>,
+) -> Result<(), DecompressError> {
+    #[cfg(all(feature = "std", feature = "simd"))]
+    {
+        let level = fearless_simd::Level::new();
+        return fearless_simd::dispatch!(level, _simd => decode_execute_sequences_slice::<NEAR_HISTORY>(seq_data, num_sequences, seq_tables, rep_offsets, literals, output, len, scope));
+    }
+
+    // Scalar build: no `std` or no `simd`.
+    #[allow(unreachable_code)]
+    decode_execute_sequences_slice::<NEAR_HISTORY>(
+        seq_data,
+        num_sequences,
+        seq_tables,
+        rep_offsets,
+        literals,
+        output,
+        len,
+        scope,
+    )
 }
 
 /// [`decode_sequences_dispatch`] into a streaming history: the block starts
@@ -1186,40 +1258,8 @@ pub(crate) fn decode_sequences_dispatch_room(
         return result;
     }
 
-    #[cfg(all(feature = "std", feature = "simd", not(feature = "paranoid")))]
-    {
-        let level = fearless_simd::Level::new();
-        return fearless_simd::dispatch!(level, _simd => {
-            if scope.history.is_empty() {
-                decode_execute_sequences_room::<false>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    len,
-                    scope,
-                )
-            } else {
-                decode_execute_sequences_room::<true>(
-                    seq_data,
-                    num_sequences,
-                    seq_tables,
-                    rep_offsets,
-                    literals,
-                    output,
-                    len,
-                    scope,
-                )
-            }
-        });
-    }
-
-    // Scalar build: no `std`, no `simd`, or `paranoid`.
-    #[allow(unreachable_code)]
-    if scope.history.is_empty() {
-        decode_execute_sequences_room::<false>(
+    if !scope.near_history(*len, num_sequences) {
+        decode_sequences_loop_room::<false>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1230,7 +1270,7 @@ pub(crate) fn decode_sequences_dispatch_room(
             scope,
         )
     } else {
-        decode_execute_sequences_room::<true>(
+        decode_sequences_loop_room::<true>(
             seq_data,
             num_sequences,
             seq_tables,
@@ -1241,6 +1281,43 @@ pub(crate) fn decode_sequences_dispatch_room(
             scope,
         )
     }
+}
+
+/// The sequence loop of [`decode_sequences_dispatch_room`], one function for each
+/// `NEAR_HISTORY`: in a shared one, the two loops change each other's code.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(all(feature = "std", feature = "simd", not(feature = "paranoid"))),
+    inline(never)
+)]
+fn decode_sequences_loop_room<const NEAR_HISTORY: bool>(
+    seq_data: &[u8],
+    num_sequences: u32,
+    seq_tables: &SequenceDecodeTables,
+    rep_offsets: &mut [u32; 3],
+    literals: Literals<'_>,
+    output: &mut Vec<u8>,
+    len: &mut usize,
+    scope: SequenceOutputScope<'_>,
+) -> Result<(), DecompressError> {
+    #[cfg(all(feature = "std", feature = "simd", not(feature = "paranoid")))]
+    {
+        let level = fearless_simd::Level::new();
+        return fearless_simd::dispatch!(level, _simd => decode_execute_sequences_room::<NEAR_HISTORY>(seq_data, num_sequences, seq_tables, rep_offsets, literals, output, len, scope));
+    }
+
+    // Scalar build: no `std`, no `simd`, or `paranoid`.
+    #[allow(unreachable_code)]
+    decode_execute_sequences_room::<NEAR_HISTORY>(
+        seq_data,
+        num_sequences,
+        seq_tables,
+        rep_offsets,
+        literals,
+        output,
+        len,
+        scope,
+    )
 }
 
 #[cfg(test)]

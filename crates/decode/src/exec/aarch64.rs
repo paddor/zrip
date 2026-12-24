@@ -97,7 +97,7 @@ impl RowDecoder {
 /// next.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) fn run_sequences<const NARROW: bool, const EXACT: bool>(
+pub(super) fn run_sequences<const NEAR_HISTORY: bool, const NARROW: bool, const EXACT: bool>(
     bits: SeqBits,
     data: &[u8],
     num_sequences: u32,
@@ -131,21 +131,21 @@ pub(super) fn run_sequences<const NARROW: bool, const EXACT: bool>(
         while left != 0 {
             let next = dec.decode::<true>(&mut b, data, tables);
             let (ll, ml, offset) = cur;
-            out.execute(literals, lp, ll, ml, offset, history)?;
+            out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
             lp += ll;
             cur = next;
             left -= 1;
         }
         let last = dec.decode::<false>(&mut b, data, tables);
         let (ll, ml, offset) = cur;
-        out.execute(literals, lp, ll, ml, offset, history)?;
+        out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
         lp += ll;
         let (ll, ml, offset) = last;
-        out.execute(literals, lp, ll, ml, offset, history)?;
+        out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
         lp += ll;
     } else {
         let (ll, ml, offset) = dec.decode::<false>(&mut b, data, tables);
-        out.execute(literals, lp, ll, ml, offset, history)?;
+        out.execute::<NEAR_HISTORY>(literals, lp, ll, ml, offset, history)?;
         lp += ll;
     }
 

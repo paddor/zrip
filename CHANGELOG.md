@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Frames decode faster with a dictionary, small ones most. On Zen 4, inputs
+  of 512 B to 8 KB take 11-17% less time on average, text up to 40% less.
+  Inputs of 64 B take 4% less and inputs of 64 KB 7% less; only 64-byte
+  slices of `ooffice` take 5% (5 ns) longer. On an Apple M5, most inputs up
+  to 16 KB take 4-42% less time. Frames without a dictionary keep their speed
+  on Zen 4 and take 5-17% less time on the M5. The decode-only WASM file
+  grows by 7.2 KB.
+  - A match that lies in the dictionary is copied in 32-byte chunks, like a
+    match in the output, instead of byte-exactly. Small blocks near the
+    frame's start, and all blocks on AArch64, do so inside the sequence loop.
+  - A context that has decoded 4096 literals with the dictionary's Huffman
+    table builds a two-symbol table once and then reads two literals per
+    lookup, as C zstd does. On x86, it does so only if the table yields more
+    than 1.3 symbols per lookup.
+
 ## [0.8.37] - 2026-12-16
 
 ### Fixed
