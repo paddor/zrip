@@ -2370,3 +2370,90 @@ fn find_frame_compressed_size_matches_c() {
         Err(zrip::DecompressError::BadMagic)
     );
 }
+
+/// One context decodes many small C zstd frames that share a dictionary,
+/// enough for it to build the dictionary's two-symbol Huffman rows, mixed
+/// with frames that bring their own Huffman table. Every output matches, in
+/// each kind of output buffer and when streaming.
+#[test]
+fn c_dict_frames_decode_in_one_context() {
+    let line = |i: u32| {
+        let h = i.wrapping_mul(2_654_435_761);
+        format!(
+            "{{\"id\":{i},\"user\":\"user_{:04x}\",\"action\":\"{}\",\"note\":\"{:x} {:o}\"}}\n",
+            h >> 16,
+            ["login", "logout", "purchase", "refund", "view"][(h % 5) as usize],
+            h.wrapping_mul(31),
+            h % 7919,
+        )
+    };
+    let samples: Vec<Vec<u8>> = (0..2000).map(|i| line(i).into_bytes()).collect();
+    let dict = zstd::dict::from_samples(&samples, 8192).unwrap();
+    let zdict = zrip::Dictionary::from_bytes(&dict).unwrap();
+    for level in [-5, 1, 3, 9] {
+        let mut c = zstd::bulk::Compressor::with_dictionary(level, &dict).unwrap();
+        let mut ctx = zrip::DecompressContext::with_dict(zdict.clone());
+        let mut slices = zrip::DecompressContext::with_dict(zdict.clone());
+        let mut push =
+            zrip::FrameDecoder::with_dict(std::io::Cursor::new(Vec::new()), zdict.clone());
+        for i in 0..600u32 {
+            let mut data: Vec<u8> = (0..=i % 9)
+                .flat_map(|k| line(100_000 + i * 16 + k).into_bytes())
+                .collect();
+            if i % 11 == 0 {
+                // Other symbols: the frame brings its own table or none.
+                data = data
+                    .repeat(4)
+                    .iter()
+                    .map(|b| b.wrapping_mul(3) ^ (i as u8))
+                    .collect();
+            }
+            data.truncate(data.len() - (i as usize * 7) % 60);
+            let frame = c.compress(&data).unwrap();
+            let what = format!("level {level}, message {i}, {} bytes", data.len());
+            assert_eq!(ctx.decompress(&frame).unwrap(), &data[..], "{what}");
+            let mut exact = vec![0u8; data.len()];
+            assert_eq!(
+                slices.decompress_to_slice(&frame, &mut exact),
+                Ok(data.len()),
+                "{what}"
+            );
+            assert_eq!(exact, data, "{what}");
+            push.reset(std::io::Cursor::new(frame.clone()));
+            let mut streamed = Vec::new();
+            std::io::Read::read_to_end(&mut push, &mut streamed).unwrap();
+            assert_eq!(streamed, data, "{what}");
+            // Damage must fail or decode as it does without the rows.
+            let mut bad = frame.clone();
+            let at = 9 + (i as usize * 13) % (bad.len() - 9);
+            bad[at] ^= 1 << (i % 8);
+            let fresh = zrip::decompress_with_dict(&bad, &zdict);
+            assert_eq!(
+                ctx.decompress(&bad).map(|out| out.into_owned()),
+                fresh,
+                "{what}, byte {at}"
+            );
+        }
+        // Large messages: blocks with many sequences, and blocks far from
+        // the frame's start, which still copy from the dictionary.
+        for lines in [100u32, 700, 4000] {
+            let data: Vec<u8> = (0..lines)
+                .flat_map(|k| line(900_000 + k).into_bytes())
+                .collect();
+            let frame = c.compress(&data).unwrap();
+            let what = format!("level {level}, {} bytes", data.len());
+            assert!(*ctx.decompress(&frame).unwrap() == data[..], "{what}");
+            let mut exact = vec![0u8; data.len()];
+            assert_eq!(
+                slices.decompress_to_slice(&frame, &mut exact),
+                Ok(data.len()),
+                "{what}"
+            );
+            assert!(exact == data, "{what}");
+            push.reset(std::io::Cursor::new(frame));
+            let mut streamed = Vec::new();
+            std::io::Read::read_to_end(&mut push, &mut streamed).unwrap();
+            assert!(streamed == data, "{what}");
+        }
+    }
+}

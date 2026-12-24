@@ -219,6 +219,10 @@ impl SequenceOutput<'_, '_> {
 /// Bytes the fast sequence path reads past the end of a literal run.
 pub(crate) const LITERAL_OVERREAD: usize = 32;
 
+/// Bytes the fast sequence path reads past the end of a match that lies in
+/// the history before the frame.
+const HISTORY_OVERREAD: usize = 32;
+
 /// A block's literals and the slack after them.
 ///
 /// The fast sequence path copies literals in whole chunks and reads up to
@@ -346,7 +350,8 @@ impl<const NARROW: bool, const EXACT: bool> SeqOut<'_, NARROW, EXACT> {
 
     /// Executes one sequence: `ll` literals from `lits[lp..]`, then `ml`
     /// bytes copied from `offset` bytes back. A match may reach before the
-    /// frame into `history`.
+    /// frame into `history`: with `NEAR_HISTORY` inline, otherwise by way of
+    /// the exact path.
     ///
     /// The fast path makes three tests: the block's limit, the literals'
     /// end against their slack, and the offset. Everything else, including
@@ -354,7 +359,7 @@ impl<const NARROW: bool, const EXACT: bool> SeqOut<'_, NARROW, EXACT> {
     /// [`execute_exact`]. With `NARROW`, the tests cover the bounds of each
     /// copy's first chunk, and the compiler drops those checks.
     #[inline(always)]
-    pub(crate) fn execute(
+    pub(crate) fn execute<const NEAR_HISTORY: bool>(
         &mut self,
         lits: Literals<'_>,
         lp: usize,
@@ -380,14 +385,34 @@ impl<const NARROW: bool, const EXACT: bool> SeqOut<'_, NARROW, EXACT> {
         // `checked_sub` tells the compiler that the source is at most
         // `lit_end`, which bounds its first chunk.
         match lit_end.checked_sub(offset) {
-            Some(src) if likely(lp + ll + LITERAL_OVERREAD <= lits.fast.len() && offset != 0) => {
+            Some(src) if likely(lp + ll + LITERAL_OVERREAD <= lits.fast.len()) => {
                 let mut dst = Dst(self.buf);
                 dst.wild_literals(op, lits.fast, lp, ll);
-                dst.wild_match(lit_end, src, offset, ml);
+                if !dst.wild_match(lit_end, src, offset, ml) {
+                    return Err(DecompressError::InvalidOffset);
+                }
                 self.op = match_end;
                 Ok(())
             }
             _ => {
+                // A match inside the history: with a dictionary, most of a
+                // small message's matches. One that ends within a chunk of
+                // the history's end, or continues into the output, takes
+                // the exact path.
+                let before = offset.wrapping_sub(lit_end);
+                if NEAR_HISTORY
+                    && likely(
+                        before <= history.len()
+                            && ml + HISTORY_OVERREAD <= before
+                            && lp + ll + LITERAL_OVERREAD <= lits.fast.len(),
+                    )
+                {
+                    let mut dst = Dst(self.buf);
+                    dst.wild_literals(op, lits.fast, lp, ll);
+                    dst.wild_history(lit_end, history, history.len() - before, ml);
+                    self.op = match_end;
+                    return Ok(());
+                }
                 let span = Span { op, ll, ml };
                 self.op = execute_exact::<true>(
                     Dst(self.buf),
@@ -473,11 +498,22 @@ fn execute_exact<const WILD: bool>(
     history: &[u8],
 ) -> Result<usize, DecompressError> {
     let Span { op, ll, ml } = span;
+    let lit_end = op + ll;
+    let before = offset.wrapping_sub(lit_end);
+    if WILD
+        && before <= history.len()
+        && ml + HISTORY_OVERREAD <= before
+        && lp + ll + LITERAL_OVERREAD <= lits.len()
+    {
+        // Inside the history, away from its end: whole chunks.
+        dst.wild_literals(op, lits, lp, ll);
+        dst.wild_history(lit_end, history, history.len() - before, ml);
+        return Ok(lit_end + ml);
+    }
     if lp > lits.len() || ll > lits.len() - lp {
         return Err(DecompressError::CorruptLiterals);
     }
     dst.put(op, &lits[lp..lp + ll]);
-    let lit_end = op + ll;
     if offset == 0 {
         return Err(DecompressError::InvalidOffset);
     }
@@ -542,12 +578,37 @@ impl Dst<'_> {
         }
     }
 
-    /// Copies a match of `len` bytes from `src`, `offset` bytes before `at`,
-    /// in whole chunks. Requires `1 <= offset <= at` and `at + len` within
-    /// the limit.
+    /// Copies `len` bytes from `history[src..]` to `at` in whole 32-byte
+    /// chunks. On x86, `copy_from_slice` takes over past 64 bytes: `xml`
+    /// slices with a dictionary took 5% longer without it. On the Apple M5,
+    /// its call slows the sequence loop by up to 5%, also where no dictionary
+    /// is used. Requires `src + len + HISTORY_OVERREAD <= history.len()` and
+    /// `at + len` within the limit.
     #[inline(always)]
-    fn wild_match(&mut self, at: usize, src: usize, offset: usize, len: usize) {
-        debug_assert!(offset >= 1 && offset <= at && src == at - offset);
+    fn wild_history(&mut self, at: usize, history: &[u8], src: usize, len: usize) {
+        debug_assert!(src + len + HISTORY_OVERREAD <= history.len());
+        self.0[at..at + 32].copy_from_slice(&history[src..src + 32]);
+        if cfg!(target_arch = "aarch64") {
+            let mut i = 32;
+            while i < len {
+                let (d, s) = (at + i, src + i);
+                self.0[d..d + 32].copy_from_slice(&history[s..s + 32]);
+                i += 32;
+            }
+        } else if len > 64 {
+            self.0[at + 32..at + len].copy_from_slice(&history[src + 32..src + len]);
+        } else if len > 32 {
+            self.0[at + 32..at + 64].copy_from_slice(&history[src + 32..src + 64]);
+        }
+    }
+
+    /// Copies a match of `len` bytes from `src`, `offset` bytes before `at`,
+    /// in whole chunks. Requires `offset <= at` and `at + len` within the
+    /// limit. Returns false for the invalid offset 0, before writing: the
+    /// test sits with the offsets below 8, off the path of all others.
+    #[inline(always)]
+    fn wild_match(&mut self, at: usize, src: usize, offset: usize, len: usize) -> bool {
+        debug_assert!(offset <= at && src == at - offset);
         let out = &mut *self.0;
         if offset >= 32 {
             chunk::<32>(out, src, at);
@@ -570,6 +631,9 @@ impl Dst<'_> {
             // and at least 8.
             let mut src = src;
             if offset < 8 {
+                if offset == 0 {
+                    return false;
+                }
                 for k in 0..4 {
                     out[at + k] = out[src + k];
                 }
@@ -587,6 +651,7 @@ impl Dst<'_> {
                 i += 8;
             }
         }
+        true
     }
 }
 
@@ -702,16 +767,22 @@ mod tests {
         offset: usize,
         history: &[u8],
     ) -> Result<Vec<u8>, DecompressError> {
-        let narrow = seq_out_run_as::<true>(prefix, lits, slack, ml, offset, history);
-        let wide = seq_out_run_as::<false>(prefix, lits, slack, ml, offset, history);
-        assert_eq!(narrow, wide);
+        let narrow = seq_out_run_as::<true, true>(prefix, lits, slack, ml, offset, history);
+        for other in [
+            seq_out_run_as::<true, false>(prefix, lits, slack, ml, offset, history),
+            seq_out_run_as::<false, true>(prefix, lits, slack, ml, offset, history),
+            seq_out_run_as::<false, false>(prefix, lits, slack, ml, offset, history),
+        ] {
+            assert_eq!(other, narrow);
+        }
         // A caller's buffer that ends where the sequence does, or up to
         // `WILD_WRITE_PAST_END` bytes later, takes the exact copies; one
         // that ends that far past it takes the wild ones. Same result.
         for extra in [0, WILD_WRITE_PAST_END - 1, WILD_WRITE_PAST_END] {
             for exact in [
-                seq_out_run_exact::<true>(prefix, lits, slack, ml, offset, history, extra),
-                seq_out_run_exact::<false>(prefix, lits, slack, ml, offset, history, extra),
+                seq_out_run_exact::<true, true>(prefix, lits, slack, ml, offset, history, extra),
+                seq_out_run_exact::<true, false>(prefix, lits, slack, ml, offset, history, extra),
+                seq_out_run_exact::<false, true>(prefix, lits, slack, ml, offset, history, extra),
             ] {
                 assert_eq!(exact, narrow, "EXACT output, {extra} bytes past");
             }
@@ -721,7 +792,7 @@ mod tests {
 
     /// `seq_out_run_as` into an `EXACT` buffer of non-zero bytes that ends
     /// `extra` bytes after the sequence.
-    fn seq_out_run_exact<const NARROW: bool>(
+    fn seq_out_run_exact<const NARROW: bool, const NEAR: bool>(
         prefix: &[u8],
         lits: &[u8],
         slack: usize,
@@ -735,7 +806,7 @@ mod tests {
         let mut v = prefix.to_vec();
         v.resize(prefix.len() + lits.len() + ml + extra, 0x55);
         let mut out = SeqOut::<NARROW, true>::new(&mut v, prefix.len());
-        let result = out.execute(
+        let result = out.execute::<NEAR>(
             Literals::new(&buf, lits.len()),
             0,
             lits.len(),
@@ -756,10 +827,10 @@ mod tests {
         let mut out = SeqOut::<true, true>::new(&mut v, 4);
         let lits = Literals::new(&lits, 8);
         assert_eq!(
-            out.execute(lits, 0, 8, 21, 3, &[]),
+            out.execute::<true>(lits, 0, 8, 21, 3, &[]),
             Err(DecompressError::BlockTooLarge)
         );
-        assert_eq!(out.execute(lits, 0, 8, 20, 3, &[]), Ok(()));
+        assert_eq!(out.execute::<true>(lits, 0, 8, 20, 3, &[]), Ok(()));
         assert_eq!(out.op(), 32);
         assert_eq!(
             out.extend_literals(lits, 0, 1),
@@ -769,7 +840,7 @@ mod tests {
         assert_eq!(&v[12..], b"xxxxxxxxxxxxxxxxxxxx");
     }
 
-    fn seq_out_run_as<const NARROW: bool>(
+    fn seq_out_run_as<const NARROW: bool, const NEAR: bool>(
         prefix: &[u8],
         lits: &[u8],
         slack: usize,
@@ -781,7 +852,7 @@ mod tests {
         buf.resize(lits.len() + slack, 0xAA);
         let mut v = prefix.to_vec();
         let result = with_seq_out::<NARROW, _>(&mut v, lits.len() + ml, 0, |out| {
-            out.execute(
+            out.execute::<NEAR>(
                 Literals::new(&buf, lits.len()),
                 0,
                 lits.len(),
@@ -912,11 +983,11 @@ mod tests {
         let lits = [0u8; LITERAL_OVERREAD];
         with_seq_out::<true, _>(&mut v, 8, 4, |out| {
             assert_eq!(
-                out.execute(Literals::new(&lits, 0), 0, 0, 4, 3, &[]),
+                out.execute::<true>(Literals::new(&lits, 0), 0, 0, 4, 3, &[]),
                 Err(DecompressError::InvalidOffset)
             );
             assert_eq!(
-                out.execute(Literals::new(&lits, 0), 0, 0, 4, 2, &[]),
+                out.execute::<true>(Literals::new(&lits, 0), 0, 0, 4, 2, &[]),
                 Ok(())
             );
         });
@@ -930,7 +1001,7 @@ mod tests {
         let mut v = b"ab".to_vec();
         with_seq_out::<true, _>(&mut v, 32, 0, |out| {
             assert_eq!(
-                out.execute(Literals::new(&lits, 10), 4, 8, 3, 1, &[]),
+                out.execute::<true>(Literals::new(&lits, 10), 4, 8, 3, 1, &[]),
                 Err(DecompressError::CorruptLiterals)
             );
         });
@@ -938,7 +1009,7 @@ mod tests {
         let mut v = b"ab".to_vec();
         with_seq_out::<true, _>(&mut v, 8, 0, |out| {
             assert_eq!(
-                out.execute(Literals::new(&lits, 10), 0, 4, 5, 1, &[]),
+                out.execute::<true>(Literals::new(&lits, 10), 0, 4, 5, 1, &[]),
                 Err(DecompressError::BlockTooLarge)
             );
             assert_eq!(
@@ -973,6 +1044,51 @@ mod tests {
         }
         let err = seq_out_run(prefix, lits, 0, 3, 23, history).unwrap_err();
         assert_eq!(err, DecompressError::InvalidOffset);
+    }
+
+    /// Matches that start in the history give the same output from the
+    /// chunked copy as byte by byte, wherever they end: well inside the
+    /// history, within a chunk of its end, at it, or in the output.
+    #[test]
+    fn seq_out_copies_history_matches_of_every_reach() {
+        let history: Vec<u8> = (0..200u32).map(|i| (i * 37 + 11) as u8).collect();
+        let prefix = b"0123456";
+        for lits in [&b""[..], b"literals", &[b'z'; 45]] {
+            let mut head = prefix.to_vec();
+            head.extend_from_slice(lits);
+            for before in (1..=100).chain([150, 199, 200]) {
+                for ml in [1, 3, 4, 31, 32, 33, 63, 64, 65, 100] {
+                    let mut all = history.clone();
+                    all.extend_from_slice(&head);
+                    for _ in 0..ml {
+                        all.push(all[all.len() - head.len() - before]);
+                    }
+                    for slack in [LITERAL_OVERREAD, 0] {
+                        let got =
+                            seq_out_run(prefix, lits, slack, ml, head.len() + before, &history);
+                        assert_eq!(
+                            got.unwrap(),
+                            all[history.len()..],
+                            "before={before} ml={ml} lits={} slack={slack}",
+                            lits.len()
+                        );
+                    }
+                }
+            }
+            for before in [201, 202, 5000] {
+                assert_eq!(
+                    seq_out_run(
+                        prefix,
+                        lits,
+                        LITERAL_OVERREAD,
+                        4,
+                        head.len() + before,
+                        &history
+                    ),
+                    Err(DecompressError::InvalidOffset)
+                );
+            }
+        }
     }
 
     #[test]

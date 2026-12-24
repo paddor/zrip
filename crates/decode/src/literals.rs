@@ -7,7 +7,8 @@ use crate::fast_vec::{LITERAL_OVERREAD, Literals};
 use zrip_core::error::DecompressError;
 use zrip_core::huffman::decode::{
     build_pair_table, build_row_table, decode_4_streams_into, decode_4_streams_pairs_rows_into,
-    decode_4_streams_rows_into, decode_single_stream_vec, prefers_pairs,
+    decode_4_streams_rows_into, decode_single_stream_pairs_vec, decode_single_stream_vec,
+    prefers_pairs,
 };
 use zrip_core::huffman::weights::{build_huffman_decode_tables_into, parse_huffman_weights_into};
 use zrip_core::huffman::{FAST_LOOP_ROWS, FAST_TABLE_LOG};
@@ -162,7 +163,53 @@ pub(crate) fn decode_literals_ws(
     ws: &mut BlockDecodeWorkspace,
     block_size_max: usize,
 ) -> Result<(usize, LiteralsAt), DecompressError> {
+    // Ahead of the decoder for all sections: a test inside it slows blocks
+    // that do not use a dictionary by 3-4% on Zen 4.
+    if ws.huf_is_dict
+        && data
+            .first()
+            .is_some_and(|b| b & 0x0F == TREELESS_ONE_STREAM)
+        && let Some(result) = decode_dict_literals(data, ws, block_size_max)
+    {
+        return result;
+    }
     simd_body!(decode_literals_ws_impl(data, ws, block_size_max))
+}
+
+/// The low four bits of a treeless section with a single stream: its type and
+/// its size format.
+const TREELESS_ONE_STREAM: u8 = 0b0011;
+
+/// Decodes a [`TREELESS_ONE_STREAM`] section with the dictionary's two-symbol
+/// table. `None` if that table is not in use, or if the section is invalid
+/// before its stream: [`decode_literals_ws_impl`] then decodes it or returns
+/// the error.
+#[inline(never)]
+fn decode_dict_literals(
+    data: &[u8],
+    ws: &mut BlockDecodeWorkspace,
+    block_size_max: usize,
+) -> Option<Result<(usize, LiteralsAt), DecompressError>> {
+    let (regen_size, compressed_size, _, header_size) = parse_compressed_header(data).ok()?;
+    let stream = data.get(header_size..header_size + compressed_size)?;
+    if !ws.huf_valid || regen_size > block_size_max || !ws.dict_pairs_ready(regen_size) {
+        return None;
+    }
+    let result = simd_body!(decode_single_stream_pairs_vec(
+        &ws.huf_table,
+        ws.huf_table_log,
+        &ws.cached_dict_pairs,
+        stream,
+        regen_size,
+        &mut ws.literal_buf,
+    ));
+    Some(result.map(|()| {
+        ws.literal_buf.resize(regen_size + LITERAL_OVERREAD, 0);
+        (
+            header_size + compressed_size,
+            LiteralsAt::Buffer(regen_size),
+        )
+    }))
 }
 
 #[inline(always)]

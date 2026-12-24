@@ -97,6 +97,73 @@ pub fn decode_single_stream_vec(
     result
 }
 
+/// [`decode_single_stream_vec`] with the two-symbol table that
+/// [`build_pair_table`] builds from `table`. The output and the errors are
+/// the same.
+#[inline(always)]
+pub fn decode_single_stream_pairs_vec(
+    table: &[HuffmanDecodeEntry],
+    table_log: u8,
+    pairs: &[u32],
+    data: &[u8],
+    output_size: usize,
+    output: &mut Vec<u8>,
+) -> Result<(), DecompressError> {
+    validate_decode_table(table, table_log)?;
+    let pairs: &[u32; PAIR_TABLE_SIZE] = pairs
+        .first_chunk()
+        .ok_or(DecompressError::BadHuffmanStream)?;
+    prepare_output(output, output_size);
+    // No closure here: it would not inline into the `fearless_simd` body.
+    let result = match ReverseBitReader::new(data) {
+        Ok(mut reader) => {
+            let done = decode_stream_pairs(pairs, &mut reader, output);
+            decode_stream_tail(table, table_log, &mut reader, &mut output[done..])
+        }
+        Err(_) => Err(DecompressError::BadHuffmanStream),
+    };
+    if result.is_err() {
+        output.clear();
+    }
+    result
+}
+
+/// Decodes `reader`'s stream into `output` two symbols per lookup while whole
+/// rounds of five lookups fit, and returns the symbols decoded.
+#[inline(always)]
+fn decode_stream_pairs(
+    pairs: &[u32; PAIR_TABLE_SIZE],
+    reader: &mut ReverseBitReader,
+    output: &mut [u8],
+) -> usize {
+    // A round's lookups, the bits they take at most, which a refill leaves,
+    // and the bytes they may write.
+    const LOOKUPS: usize = 5;
+    const ROUND_BITS: u32 = LOOKUPS as u32 * PAIR_TABLE_LOG as u32;
+    const WINDOW: usize = 2 * LOOKUPS;
+    let mut done = 0;
+    while let Some(window) = output[done..].first_chunk_mut::<WINDOW>() {
+        reader.refill();
+        if 64u32.saturating_sub(reader.bits_consumed) < ROUND_BITS {
+            break;
+        }
+        let mut container = reader.container << (reader.bits_consumed & 63);
+        let mut count = 0usize;
+        for _ in 0..LOOKUPS {
+            let row = pairs[(container >> (64 - PAIR_TABLE_LOG as u32)) as usize];
+            let bits = (row >> 16) & 0xFF;
+            container <<= bits & 63;
+            reader.bits_consumed += bits;
+            // At most 8 before the last lookup.
+            let at = count.min(WINDOW - 2);
+            window[at..at + 2].copy_from_slice(&(row as u16).to_le_bytes());
+            count += (row >> 24) as usize;
+        }
+        done += count;
+    }
+    done
+}
+
 /// Decodes a 4-stream section, a 6-byte jump table and then the streams,
 /// into a new `Vec` of `output_size` bytes.
 pub fn decode_4_streams(
@@ -381,6 +448,13 @@ pub fn build_pair_table(
     Ok(())
 }
 
+/// The symbols that the rows of a two-symbol table hold together: one or two
+/// per row. Divided by the rows, this is what one lookup yields on average
+/// for a message that fits the code.
+pub fn pair_table_symbols(pairs: &[u32]) -> usize {
+    pairs.iter().map(|row| (row >> 24) as usize).sum()
+}
+
 #[inline(always)]
 fn decode_4_streams_with(
     table: &[HuffmanDecodeEntry],
@@ -619,6 +693,53 @@ mod tests {
         }
         let symbols = symbols.iter().map(|&s| s as u8).collect();
         (table, log, symbols, codes)
+    }
+
+    /// The two-symbol single-stream decoder returns the single-symbol
+    /// decoder's output or error on valid, cut, padded and damaged streams,
+    /// and for output sizes other than the message's.
+    #[test]
+    fn single_stream_pairs_decode_like_single_symbols() {
+        let mut rand = xorshift(0x9E37_79B9_7F4A_7C15);
+        let (mut accepted, mut rejected) = (0, 0);
+        for _ in 0..if cfg!(miri) { 4 } else { 400 } {
+            let (table, log, symbols, codes) = random_code(&mut rand);
+            let mut pairs = Vec::new();
+            build_pair_table(&table, log, &mut pairs).unwrap();
+            let len = 1 + (rand() as usize) % 300;
+            let message: Vec<u8> = (0..len)
+                .map(|_| symbols[(rand() as usize) % symbols.len()])
+                .collect();
+            let stream = encode_stream(&message, &codes);
+            let mut check = |stream: &[u8], size: usize| {
+                // Stale output must not show through.
+                let (mut one, mut two) = (vec![0xAA; 7], vec![0x55; 400]);
+                let want = decode_single_stream_vec(&table, log, stream, size, &mut one);
+                let got =
+                    decode_single_stream_pairs_vec(&table, log, &pairs, stream, size, &mut two);
+                assert_eq!(got, want, "log={log} size={size}");
+                assert_eq!(two, one, "log={log} size={size}");
+                if want.is_ok() {
+                    accepted += 1;
+                } else {
+                    rejected += 1;
+                }
+                one
+            };
+            assert_eq!(check(&stream, len), message);
+            for size in [0, len - 1, len + 1, len + 40] {
+                check(&stream, size);
+            }
+            check(&stream[..stream.len() - 1], len);
+            check(&stream[1..], len);
+            for _ in 0..8 {
+                let mut damaged = stream.clone();
+                let at = (rand() as usize) % damaged.len();
+                damaged[at] ^= 1 << (rand() % 8);
+                check(&damaged, len);
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
     }
 
     /// A reverse Huffman stream that decodes to `message`.
