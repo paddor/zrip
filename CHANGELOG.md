@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Levels -2 to 2 compress arrays of 8-byte values better, such as timestamps,
+  IDs and pointers whose neighbors share 3 to 5 bytes. Levels 1 and 2 do so
+  for inputs over 16 KiB. At level 1, the timestamp columns of the NYC taxi
+  data set shrink by 21% and are now 6% smaller than C zstd's, instead of 19%
+  larger. On an Apple M5, they take about 1.5 times as long as before to
+  compress, still less than with C zstd, and 1.4 times as long to decompress,
+  since they hold more matches. Sorted microsecond timestamps shrink by 21%
+  too, and both directions get faster.
+
 ## [0.8.38] - 2026-12-24
 
 ### Changed

@@ -65,6 +65,7 @@ pub(crate) mod primitives;
 #[cfg(feature = "alloc")]
 pub mod push;
 pub(crate) mod rebase;
+pub(crate) mod records;
 pub mod strategy;
 #[cfg(feature = "std")]
 pub mod streaming;

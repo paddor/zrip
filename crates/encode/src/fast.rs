@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::primitives;
 use crate::primitives::first4;
+use crate::records;
 use crate::strategy::LevelParams;
 #[cfg(feature = "alloc")]
 use crate::table::MatchTable;
@@ -87,6 +88,21 @@ pub(crate) fn compress_fast_block(
     crate::rebase::debug_assert_fits(block_end, params.window_log);
     sequences.clear();
     let mls = params.min_match as usize;
+    // Shorter hashes find these matches themselves.
+    if mls == 7
+        && let Some(layout) = records::Layout::detect(src, block_start, block_end)
+    {
+        simd_body!(records::compress_block(
+            src,
+            block_start,
+            block_end,
+            layout,
+            params,
+            hash_table,
+            sequences,
+        ));
+        return;
+    }
     match (mls, params.hash_log) {
         (4, 14) => compress_fast_block_h14_mls4(
             src,
@@ -1258,7 +1274,7 @@ fn hash8_const<const HASH_LOG: u32>(value: u64, hash_log: u32) -> usize {
 
 /// Hash of the first `MLS` of the eight bytes `v` read at a position.
 #[inline(always)]
-fn hash_val<const HASH_LOG: u32, const MLS: usize>(v: u64, hash_log: u32) -> usize {
+pub(crate) fn hash_val<const HASH_LOG: u32, const MLS: usize>(v: u64, hash_log: u32) -> usize {
     if MLS >= 8 {
         hash8_const::<HASH_LOG>(v, hash_log)
     } else if MLS >= 7 {
