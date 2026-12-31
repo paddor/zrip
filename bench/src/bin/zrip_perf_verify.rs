@@ -91,6 +91,10 @@ enum Data {
     /// Training metric points: key, noisy `f64` value, step, timestamp.
     /// Few long matches and many short ones.
     Points,
+    /// Arrays of 8-byte values, a quarter each: sorted microseconds, whole
+    /// seconds within a day, pointers, and IDs from a pool of 5000. No
+    /// Silesia file holds such arrays.
+    Columns,
     /// Slices spread over every Silesia file, when the corpus is present.
     Silesia,
     /// Slices of Silesia's English text, `dickens` and `webster`: large
@@ -194,7 +198,7 @@ const fn case(
 /// messages to 4 MiB streams.
 #[rustfmt::skip]
 fn cases() -> Vec<Case> {
-    use Data::{Binary, Points, Silesia, SilesiaText, Text};
+    use Data::{Binary, Columns, Points, Silesia, SilesiaText, Text};
     use Op::*;
     vec![
         case("compress_l1", "64b", Compress, 1, Text, 64),
@@ -237,6 +241,11 @@ fn cases() -> Vec<Case> {
         case("points_l3", "16k", Context, 3, Points, 16 * KIB),
         case("points_l3", "256k", Context, 3, Points, 256 * KIB),
         case("points_l4", "64k", Context, 4, Points, 64 * KIB),
+        case("columns_l-2", "256k", Context, -2, Columns, 256 * KIB),
+        case("columns_l1", "64k", Context, 1, Columns, 64 * KIB),
+        case("columns_l1", "256k", Context, 1, Columns, 256 * KIB),
+        case("columns_decode", "256k_l-2", DecompressContext, -2, Columns, 256 * KIB),
+        case("columns_decode", "256k_l1", DecompressContext, 1, Columns, 256 * KIB),
         case("push_l1", "256b_flush", PushFlush, 1, Text, 256),
         case("push_l3", "256b_flush", PushFlush, 3, Text, 256),
         case("push_l3", "4k_frames", PushFrames, 3, Text, 4 * KIB),
@@ -295,6 +304,7 @@ const SMOKE: &[(&str, f64)] = &[
     ("context_l1.2k_mb_s", 30.0),
     ("context_l3.2k_mb_s", 20.0),
     ("points_l3.16k_mb_s", 20.0),
+    ("columns_l1.256k_mb_s", 50.0),
     ("dict_l3.64b_mb_s", 5.0),
     ("decompress.16k_mb_s", 100.0),
 ];
@@ -409,6 +419,28 @@ fn points(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+/// One kind of column per input, by `seed`.
+fn columns(len: usize, seed: u64) -> Vec<u8> {
+    const DAY_US: u64 = 1_704_067_200_000_000;
+    let mut rng = Rng(seed ^ 0x636f_6c75_6d6e);
+    let pool: Vec<u64> = (0..5000).map(|_| (1 << 48) + rng.below(1 << 34)).collect();
+    let mut now = DAY_US;
+    (0..len / 8)
+        .flat_map(|_| {
+            let value = match seed % 4 {
+                0 => {
+                    now += rng.below(100_000);
+                    now
+                }
+                1 => DAY_US + rng.below(86_400) * 1_000_000,
+                2 => 0x7f3a_0000_0000 + rng.below(1 << 26) * 16,
+                _ => pool[rng.below(pool.len() as u64) as usize],
+            };
+            value.to_le_bytes()
+        })
+        .collect()
+}
+
 fn inputs(case: &Case, corpus: &[Vec<u8>]) -> Vec<Vec<u8>> {
     if let Data::Silesia | Data::SilesiaText = case.data {
         // The same share of every file, at evenly spaced offsets.
@@ -428,6 +460,7 @@ fn inputs(case: &Case, corpus: &[Vec<u8>]) -> Vec<Vec<u8>> {
             Data::Text => text(case.len, seed),
             Data::Binary => binary(case.len, seed),
             Data::Points => points(case.len, seed),
+            Data::Columns => columns(case.len, seed),
             Data::Silesia | Data::SilesiaText => unreachable!(),
         })
         .collect()

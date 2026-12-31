@@ -104,6 +104,30 @@ MLS 5 to 7 set only the hash width; a match needs four equal bytes, as in C.
 MLS 8 is zrip's own and needs eight. A block that finds too few matches goes
 out raw.
 
+### Arrays of 8-byte values (`records.rs`)
+
+Timestamps, IDs and pointers share their high bytes with the value before
+them. Those matches are 3 to 5 bytes long at distance 8, so a 7-byte hash
+cannot find them and the growing step skips them. Before a Fast block with
+`min_match` 7, `Layout::detect` compares 64 samples with the values before
+them, and leaves after 8 for most other data. If the block is such an array,
+`compress_block` goes value by value: it looks the whole value up in the Fast
+hash table, and else matches its shared bytes at distance 8.
+
+L-2 skips that lookup. It would make the taxi data set's timestamp columns
+about 7% smaller there, but they would take 1.5 times as long to compress and
+1.25 times as long to decompress. The other levels keep it: without it,
+columns whose values repeat, but not next to each other, grow by up to half.
+No rule for single blocks replaced this choice, as the share of repeated
+values often only shows late in a block.
+
+No Silesia file holds such arrays, so the charts do not cover this search.
+`tests/columns.rs` compares generated columns with C zstd, and the
+performance gate has `columns_*` cases.
+
+The Fast search keeps blocks with few distinct values and arrays of 16-byte
+integers, where it finds longer matches.
+
 ### DFast match finder (`dfast.rs`)
 
 Follows C zstd's `ZSTD_compressBlock_doubleFast`: a long table of 8-byte
