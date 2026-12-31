@@ -1,6 +1,6 @@
 [package]
 name = "zrip-encode"
-version = "0.10.12"
+version = "0.10.13"
 edition = "2024"
 rust-version = "1.89"
 description = "zstd encoder for zrip (internal crate)"
