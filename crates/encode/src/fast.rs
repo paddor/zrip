@@ -90,7 +90,7 @@ pub(crate) fn compress_fast_block(
     let mls = params.min_match as usize;
     // Shorter hashes find these matches themselves.
     if mls == 7
-        && let Some(layout) = records::Layout::detect(src, block_start, block_end)
+        && let Some(layout) = records::Layout::detect(src, block_start, block_end, params)
     {
         simd_body!(records::compress_block(
             src,

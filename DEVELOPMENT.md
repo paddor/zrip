@@ -239,10 +239,10 @@ one-shot calls, contexts reused or created per message, `compress_into`, push
 streams with and without flushes, `FrameEncoder`, dictionary frames, and the
 matching decoders (one-shot, contexts, `decompress_into`, `FrameDecoder`,
 `PushDecoder`). Inputs run from 64 B messages to 4 MiB streams: generated
-logs, sensor records, training metric points, and slices of every Silesia
-file. It fails when a case falls below its floor. Each case runs in a fresh
+logs, sensor records, training metric points, columns of 8-byte values, and
+slices of every Silesia file. It fails when a case falls below its floor. Each case runs in a fresh
 worker process pinned to one CPU and reports the best of 7 rounds; a pass
-over the 84 cases takes about 35 s per build.
+over the 92 cases takes about 35 s per build.
 
 ```bash
 cargo run --release --manifest-path bench/Cargo.toml --bin zrip_perf_verify -- \

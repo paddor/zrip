@@ -112,6 +112,10 @@ name = "zrip_alloc_budget"
 path = "tests/alloc_budget.rs"
 
 [[test]]
+name = "zrip_columns"
+path = "tests/columns.rs"
+
+[[test]]
 name = "zrip_compress_into_alloc"
 path = "tests/compress_into_alloc.rs"
 

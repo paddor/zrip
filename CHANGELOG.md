@@ -12,6 +12,9 @@
   compress, still less than with C zstd, and 1.4 times as long to decompress,
   since they hold more matches. Sorted microsecond timestamps shrink by 21%
   too, and both directions get faster.
+  - Level -2 trades some of the gain for speed: it skips the search for
+    repeated values. The taxi timestamps shrink by 13-14% there and keep
+    their speed in both directions.
 
 ## [0.8.38] - 2026-12-24
 

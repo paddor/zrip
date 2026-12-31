@@ -114,6 +114,17 @@ them, and leaves after 8 for most other data. If the block is such an array,
 `compress_block` goes value by value: it looks the whole value up in the Fast
 hash table, and else matches its shared bytes at distance 8.
 
+L-2 skips that lookup. It would make the taxi data set's timestamp columns
+about 7% smaller there, but they would take 1.5 times as long to compress and
+1.25 times as long to decompress. The other levels keep it: without it,
+columns whose values repeat, but not next to each other, grow by up to half.
+No rule for single blocks replaced this choice, as the share of repeated
+values often only shows late in a block.
+
+No Silesia file holds such arrays, so the charts do not cover this search.
+`tests/columns.rs` compares generated columns with C zstd, and the
+performance gate has `columns_*` cases.
+
 The Fast search keeps blocks with few distinct values and arrays of 16-byte
 integers, where it finds longer matches.
 

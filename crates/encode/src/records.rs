@@ -6,6 +6,10 @@
 //! repeat check happens to land on them, and its step grows past them. Here
 //! the search goes value by value: it looks each one up whole, and else
 //! matches its high bytes with those of the value before.
+//!
+//! The lookup makes columns with repeated values smaller, but takes a third
+//! of the encode time, and its far matches decode slower. The fastest level
+//! that searches this way, L-2, goes without it.
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
@@ -27,6 +31,12 @@ const MAX_DIFFERENT: u8 = 4;
 /// Shorter blocks leave too few values per sample.
 const MIN_VALUES: usize = 4 * SAMPLES;
 
+/// Whether the search looks values up whole. L-2 does not: of the levels that
+/// hash seven bytes, it alone both starts at a step of 3 and grows it fast.
+fn looks_up(params: &LevelParams) -> bool {
+    params.target_length < 2 || params.search_strength > 4
+}
+
 /// Where the values of a block lie, and which of their bytes they share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
@@ -41,7 +51,12 @@ pub(crate) struct Layout {
 impl Layout {
     /// Samples a block for 8-byte values with 3 to 5 neighboring bytes in
     /// common, at any alignment.
-    pub(crate) fn detect(src: &[u8], block_start: usize, block_end: usize) -> Option<Self> {
+    pub(crate) fn detect(
+        src: &[u8],
+        block_start: usize,
+        block_end: usize,
+        params: &LevelParams,
+    ) -> Option<Self> {
         let values = (block_end - block_start) / WIDTH;
         if values < MIN_VALUES {
             return None;
@@ -78,9 +93,11 @@ impl Layout {
             return None;
         }
         // With few distinct values, the Fast search copies several at once.
+        // Without lookups, one repeated sample is a reason to leave them to it.
+        let max_repeated = usize::from(looks_up(params));
         sampled.sort_unstable();
         let repeated = sampled.windows(2).filter(|pair| pair[0] == pair[1]).count();
-        (repeated <= SAMPLES / 64).then_some(Self { varying, shared })
+        (repeated <= max_repeated).then_some(Self { varying, shared })
     }
 }
 
@@ -96,44 +113,80 @@ pub(crate) fn compress_block(
     hash_table: &mut [u32],
     sequences: &mut Vec<Sequence>,
 ) {
-    let max_distance = 1usize << params.window_log;
-    let mut anchor = block_start;
-    // The first varying byte of a value. The search reads up to 12 bytes
-    // before the shared bytes that follow it.
-    let mut pos = block_start + 2 * WIDTH + layout.varying;
-    while pos + 2 * WIDTH <= block_end {
-        let value = rd64(src, pos);
-        let slot = hash_val::<0, 8>(value, params.hash_log);
-        let idx = hash_load(hash_table, slot) as usize;
-        hash_store(hash_table, slot, pos as u32);
-        if anchor <= pos && in_window(pos, idx, max_distance) && rd64(src, idx) == value {
-            let len = WIDTH + count_match(src, pos + WIDTH, idx + WIDTH, block_end);
-            sequences.push(Sequence {
-                literal_length: (pos - anchor) as u32,
-                offset: (pos - idx) as u32,
-                match_length: len as u32,
-            });
-            anchor = pos + len;
-            pos += len / WIDTH * WIDTH;
-            continue;
-        }
+    let search = Search {
+        src,
+        block_end,
+        shared: layout.shared,
+        params,
+        anchor: block_start,
+        // The first varying byte of a value. The search reads up to 12 bytes
+        // before the shared bytes that follow it.
+        pos: block_start + 2 * WIDTH + layout.varying,
+    };
+    if looks_up(params) {
+        search.run::<true>(hash_table, sequences);
+    } else {
+        search.run::<false>(hash_table, sequences);
+    }
+}
 
-        let shared = pos + WIDTH - layout.shared;
-        pos += WIDTH;
-        // `to_le` puts the first byte lowest, as reads are in native order.
-        let diff = (rd64(src, shared) ^ rd64(src, shared - WIDTH)).to_le();
-        let len = (diff.trailing_zeros() / 8) as usize;
-        if len < 3 || shared < anchor {
-            continue;
+struct Search<'a> {
+    src: &'a [u8],
+    block_end: usize,
+    shared: usize,
+    params: &'a LevelParams,
+    /// End of the last match.
+    anchor: usize,
+    /// The first varying byte of the next value.
+    pos: usize,
+}
+
+impl Search<'_> {
+    /// Searches the rest of the block. With `LOOK_UP`, looks each value up
+    /// whole first.
+    #[inline(always)]
+    fn run<const LOOK_UP: bool>(&self, hash_table: &mut [u32], sequences: &mut Vec<Sequence>) {
+        let Self { src, block_end, .. } = *self;
+        let max_distance = 1usize << self.params.window_log;
+        let mut anchor = self.anchor;
+        let mut pos = self.pos;
+        while pos + 2 * WIDTH <= block_end {
+            if LOOK_UP {
+                let value = rd64(src, pos);
+                let slot = hash_val::<0, 8>(value, self.params.hash_log);
+                let idx = hash_load(hash_table, slot) as usize;
+                hash_store(hash_table, slot, pos as u32);
+                if anchor <= pos && in_window(pos, idx, max_distance) && rd64(src, idx) == value {
+                    let len = WIDTH + count_match(src, pos + WIDTH, idx + WIDTH, block_end);
+                    sequences.push(Sequence {
+                        literal_length: (pos - anchor) as u32,
+                        offset: (pos - idx) as u32,
+                        match_length: len as u32,
+                    });
+                    anchor = pos + len;
+                    pos += len / WIDTH * WIDTH;
+                    continue;
+                }
+            }
+
+            let shared = pos + WIDTH - self.shared;
+            pos += WIDTH;
+            // `to_le` puts the first byte lowest, as reads are in native
+            // order.
+            let diff = (rd64(src, shared) ^ rd64(src, shared - WIDTH)).to_le();
+            let len = (diff.trailing_zeros() / 8) as usize;
+            if len < 3 || shared < anchor {
+                continue;
+            }
+            let before = (rd32(src, shared - 4) ^ rd32(src, shared - 4 - WIDTH)).to_le();
+            let back = ((before.leading_zeros() / 8) as usize).min(shared - anchor);
+            sequences.push(Sequence {
+                literal_length: (shared - back - anchor) as u32,
+                offset: WIDTH as u32,
+                match_length: (len + back) as u32,
+            });
+            anchor = shared + len;
         }
-        let before = (rd32(src, shared - 4) ^ rd32(src, shared - 4 - WIDTH)).to_le();
-        let back = ((before.leading_zeros() / 8) as usize).min(shared - anchor);
-        sequences.push(Sequence {
-            literal_length: (shared - back - anchor) as u32,
-            offset: WIDTH as u32,
-            match_length: (len + back) as u32,
-        });
-        anchor = shared + len;
     }
 }
 
@@ -159,7 +212,12 @@ mod tests {
     }
 
     fn detect(bytes: &[u8]) -> Option<Layout> {
-        Layout::detect(bytes, 0, bytes.len())
+        Layout::detect(
+            bytes,
+            0,
+            bytes.len(),
+            &crate::strategy::level_params(1).unwrap(),
+        )
     }
 
     #[test]
@@ -199,7 +257,7 @@ mod tests {
                 let high = 0x0102_0304_0506_0708 << (64 - 8 * shared);
                 let mut bytes = array(lead, COUNT, |x| high | (x >> (8 * shared)));
                 bytes.resize(bytes.len() + (lead + shared) % WIDTH, 3);
-                let level = [-1, 1, 2][lead % 3];
+                let level = [-2, -1, 1, 2][(lead + shared) % 4];
                 let frame = zrip::compress(&bytes, level).unwrap();
                 assert_eq!(zrip::decompress(&frame).unwrap(), bytes);
                 // The varying bytes are random. A quarter byte per value is
